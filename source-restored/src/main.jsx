@@ -12,6 +12,7 @@ import {
   ChevronDown,
   ChevronUp,
   CircleDot,
+  Clock,
   Copy,
   DoorOpen,
   Eye,
@@ -20,18 +21,23 @@ import {
   Info,
   KeyRound,
   Layers,
+  Lightbulb,
   Link as LinkIcon,
   Lock,
   LogOut,
   MapPinned,
+  Play,
   Plus,
   RotateCcw,
   Save,
   Share2,
   Sparkles,
+  Square,
   Trash2,
+  Trophy,
   Upload,
   User,
+  Volume2,
   X,
 } from "lucide-react";
 import * as THREE from "three";
@@ -165,6 +171,12 @@ function isSequentialProject(scenes = []) {
   const setting = scenes.find((scene) => typeof scene.settings?.sequential === "boolean")?.settings.sequential;
   if (typeof setting === "boolean") return setting;
   return scenes.some((scene) => sceneKeyHotspots(scene).length > 0);
+}
+
+// 시작 화면 안내문도 첫 장면의 settings.intro에 둔다. 장면 순서를 바꿔도 잃지 않게 어느 장면에 있든 찾아 읽는다.
+function projectIntro(scenes = []) {
+  const intro = scenes.find((scene) => typeof scene.settings?.intro === "string")?.settings.intro;
+  return typeof intro === "string" ? intro : "";
 }
 
 function sceneGate(scene, isSolved) {
@@ -736,6 +748,7 @@ function toWatchUrl(value) {
 
 function MediaImage({ src, alt }) {
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   if (failed) {
     return (
       <div className="media-error" role="img" aria-label={alt}>
@@ -743,7 +756,166 @@ function MediaImage({ src, alt }) {
       </div>
     );
   }
-  return <img src={src} alt={alt} decoding="async" onError={() => setFailed(true)} />;
+  return (
+    <div className={`media-image ${loaded ? "loaded" : "loading"}`}>
+      {!loaded && <span className="media-loading">그림을 불러오는 중...</span>}
+      <img src={src} alt={alt} decoding="async" onLoad={() => setLoaded(true)} onError={() => setFailed(true)} />
+    </div>
+  );
+}
+
+// ---------- 학생 화면: 미리 불러오기 ----------
+// 장면을 넘길 때 배경·팝업 그림이 빈 상자로 남지 않도록, 보기 화면에서 미리 받아 둔다.
+// 360° 배경은 three.js 캐시(THREE.Cache)에 넣어 두면 TextureLoader가 같은 주소를 다시 받지 않는다.
+THREE.Cache.enabled = true;
+const preloadedUrls = new Set();
+const preloadedImages = [];
+
+function preloadImage(url) {
+  if (!url || preloadedUrls.has(url)) return;
+  preloadedUrls.add(url);
+  const image = new Image();
+  image.decoding = "async";
+  image.src = url;
+  preloadedImages.push(image);
+}
+
+function preloadPanorama(url) {
+  const first = url ? panoramaImageCandidates(url)[0] : null;
+  if (!first || preloadedUrls.has(first)) return;
+  preloadedUrls.add(first);
+  const loader = new THREE.ImageLoader();
+  loader.setCrossOrigin("anonymous");
+  loader.load(first, undefined, undefined, () => preloadedUrls.delete(first));
+}
+
+function preloadSceneBackground(scene) {
+  if (!scene?.imageUrl) return;
+  if (scene.backgroundType === "360") preloadPanorama(scene.imageUrl);
+  else if (!scene.backgroundType || scene.backgroundType === "image") preloadImage(scene.imageUrl);
+}
+
+function preloadSceneMedia(scene) {
+  (scene?.hotspots || []).forEach((hotspot) => {
+    if (hotspot.contentType === "gallery") (hotspot.mediaItems || []).forEach((item) => preloadImage(item.url));
+  });
+}
+
+// ---------- 학생 화면: 마커 겹침 풀기 ----------
+// 핫스팟이 서로 겹치면 위에 있는 것만 눌려서 문(장면 이동)을 못 누르는 일이 생긴다.
+// 보기 화면에서는 가까운 마커끼리 밀어 띄우고, 화면 끝에 걸린 마커는 안쪽으로 들인다.
+// 저장된 좌표는 바꾸지 않고 화면에 그리는 위치만 바꾼다.
+const MARKER_MIN_GAP = 46;
+const MARKER_EDGE_MARGIN = 24;
+
+function spreadMarkers(points, width, height) {
+  const result = {};
+  if (!width || !height) {
+    points.forEach((point) => {
+      result[point.id] = { x: point.x, y: point.y };
+    });
+    return result;
+  }
+  const items = points.map((point) => ({ ...point }));
+  const visible = items.filter((item) => !item.hidden);
+  for (let pass = 0; pass < 8; pass += 1) {
+    let moved = false;
+    for (let i = 0; i < visible.length; i += 1) {
+      for (let j = i + 1; j < visible.length; j += 1) {
+        const a = visible[i];
+        const b = visible[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let distance = Math.hypot(dx, dy);
+        if (distance >= MARKER_MIN_GAP) continue;
+        if (distance < 0.5) {
+          // 완전히 같은 자리면 순서에 따라 정해진 방향으로 벌린다.
+          const angle = (j * 2.399963) % (Math.PI * 2);
+          dx = Math.cos(angle);
+          dy = Math.sin(angle);
+          distance = 1;
+        }
+        const push = (MARKER_MIN_GAP - distance) / 2;
+        const ux = dx / distance;
+        const uy = dy / distance;
+        a.x -= ux * push;
+        a.y -= uy * push;
+        b.x += ux * push;
+        b.y += uy * push;
+        moved = true;
+      }
+    }
+    visible.forEach((item) => {
+      item.x = Math.max(MARKER_EDGE_MARGIN, Math.min(width - MARKER_EDGE_MARGIN, item.x));
+      item.y = Math.max(MARKER_EDGE_MARGIN, Math.min(height - MARKER_EDGE_MARGIN, item.y));
+    });
+    if (!moved) break;
+  }
+  items.forEach((item) => {
+    result[item.id] = { x: item.x, y: item.y };
+  });
+  return result;
+}
+
+function useElementSize(ref) {
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  useEffect(() => {
+    const element = ref.current;
+    if (!element || typeof ResizeObserver === "undefined") return undefined;
+    const update = () => setSize({ width: element.clientWidth, height: element.clientHeight });
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [ref]);
+  return size;
+}
+
+// ---------- 360°: 위·아래 빈 곳 찾기 ----------
+// 휴대폰으로 찍은 360° 사진은 하늘·바닥이 하얗거나 투명하게 비어 있는 경우가 많다.
+// 비어 있는 줄을 찾아, 그 부분이 화면에 들어오지 않을 만큼만 위아래로 볼 수 있게 한다.
+function detectPanoramaLatLimits(image) {
+  const full = { top: Math.PI / 2, bottom: -Math.PI / 2 };
+  try {
+    const width = 256;
+    const height = 128;
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return full;
+    context.drawImage(image, 0, 0, width, height);
+    const { data } = context.getImageData(0, 0, width, height);
+    const isBlankRow = (row) => {
+      let sum = 0;
+      let sumSquares = 0;
+      let alpha = 0;
+      for (let x = 0; x < width; x += 1) {
+        const offset = (row * width + x) * 4;
+        const luminance = 0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2];
+        sum += luminance;
+        sumSquares += luminance * luminance;
+        alpha += data[offset + 3];
+      }
+      const mean = sum / width;
+      const deviation = Math.sqrt(Math.max(0, sumSquares / width - mean * mean));
+      if (alpha / width < 16) return true;
+      return deviation < 5 && (mean > 238 || mean < 10);
+    };
+    let topRow = 0;
+    while (topRow < height && isBlankRow(topRow)) topRow += 1;
+    let bottomRow = height - 1;
+    while (bottomRow > topRow && isBlankRow(bottomRow)) bottomRow -= 1;
+    const minBlankRows = Math.ceil(height * 0.03);
+    const top = topRow >= minBlankRows ? Math.PI / 2 - ((topRow + 1) / height) * Math.PI : full.top;
+    const blankBottom = height - 1 - bottomRow;
+    const bottom = blankBottom >= minBlankRows ? Math.PI / 2 - (bottomRow / height) * Math.PI : full.bottom;
+    if (top - bottom < THREE.MathUtils.degToRad(20)) return full;
+    return { top, bottom };
+  } catch {
+    // CORS 등으로 픽셀을 읽을 수 없으면 제한 없이 둔다.
+    return full;
+  }
 }
 
 function Button({ variant = "primary", className = "", ...props }) {
@@ -1286,6 +1458,25 @@ function ImageStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelect, 
   // 틀이 이미지 크기에 맞춰지므로, 이미지를 받기 전에는 자리만 잡아 둔다.
   const [loadedUrl, setLoadedUrl] = useState(null);
   const imageReady = loadedUrl === imageUrl;
+  const imageSize = useElementSize(imageRef);
+  // 보기 화면에서만 겹친 마커를 벌리고 화면 끝 마커를 안쪽으로 들인다. 편집 화면은 저장 좌표 그대로.
+  const displayPositions = useMemo(() => {
+    if (editing || !imageSize.width || !imageSize.height) return null;
+    const placed = spreadMarkers(
+      hotspots.map((hotspot) => ({
+        id: hotspot.id,
+        x: (hotspot.x / 100) * imageSize.width,
+        y: (hotspot.y / 100) * imageSize.height,
+      })),
+      imageSize.width,
+      imageSize.height,
+    );
+    const percent = {};
+    Object.entries(placed).forEach(([id, point]) => {
+      percent[id] = { x: (point.x / imageSize.width) * 100, y: (point.y / imageSize.height) * 100 };
+    });
+    return percent;
+  }, [editing, hotspots, imageSize.width, imageSize.height]);
 
   function positionFromPoint(clientX, clientY) {
     const target = imageRef.current || ref.current;
@@ -1326,6 +1517,7 @@ function ImageStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelect, 
   return (
     <div className={`stage image-stage ${imageReady ? "" : "is-loading"}`} ref={ref} onClick={handleClick}>
       {editing && <div className="stage-hint">이미지를 클릭해 핫스팟 추가</div>}
+      {!imageReady && <div className="model-overlay-message">장면을 불러오는 중입니다...</div>}
       <img
         ref={imageRef}
         src={imageUrl}
@@ -1334,7 +1526,7 @@ function ImageStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelect, 
         onLoad={() => setLoadedUrl(imageUrl)}
         onError={() => setLoadedUrl(imageUrl)}
       />
-      {hotspots.map((hotspot) => (
+      {imageReady && hotspots.map((hotspot) => (
         <HotspotMarker
           key={hotspot.id}
           hotspot={hotspot}
@@ -1347,7 +1539,7 @@ function ImageStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelect, 
             event.stopPropagation();
             onSelect(hotspot.id);
           }}
-          style={{ left: `${hotspot.x}%`, top: `${hotspot.y}%` }}
+          style={{ left: `${displayPositions?.[hotspot.id]?.x ?? hotspot.x}%`, top: `${displayPositions?.[hotspot.id]?.y ?? hotspot.y}%` }}
         />
       ))}
     </div>
@@ -1391,7 +1583,7 @@ function PanoramaStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelec
   const stageRef = useRef(null);
   const mountRef = useRef(null);
   const cameraRef = useRef(null);
-  const viewRef = useRef({ lon: Math.PI, lat: 0, fov: 75 });
+  const viewRef = useRef({ lon: Math.PI, lat: 0, fov: 75, limits: { top: Math.PI / 2, bottom: -Math.PI / 2 } });
   const hotspotsRef = useRef(hotspots);
   const pointersRef = useRef(new Map());
   const gestureRef = useRef(null);
@@ -1450,6 +1642,7 @@ function PanoramaStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelec
         return;
       }
       texture = loaded;
+      view.limits = detectPanoramaLatLimits(loaded.image);
       texture.colorSpace = THREE.SRGBColorSpace;
       material.map = texture;
       material.color.set(0xffffff);
@@ -1498,8 +1691,17 @@ function PanoramaStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelec
     let frame;
     const animate = () => {
       frame = requestAnimationFrame(animate);
-      const maxLat = Math.PI / 2 - 0.01;
-      view.lat = Math.max(-maxLat, Math.min(maxLat, view.lat));
+      // 사진의 위·아래가 비어 있으면 그 빈 곳이 화면에 들어오지 않게 위아래 보는 범위를 줄인다.
+      const poleLimit = Math.PI / 2 - 0.01;
+      const halfFov = THREE.MathUtils.degToRad(view.fov) / 2;
+      const { top, bottom } = view.limits;
+      let maxLat = top >= Math.PI / 2 ? poleLimit : Math.min(poleLimit, top - halfFov);
+      let minLat = bottom <= -Math.PI / 2 ? -poleLimit : Math.max(-poleLimit, bottom + halfFov);
+      if (minLat > maxLat) {
+        maxLat = (top + bottom) / 2;
+        minLat = maxLat;
+      }
+      view.lat = Math.max(minLat, Math.min(maxLat, view.lat));
       if (camera.fov !== view.fov) {
         camera.fov = view.fov;
         camera.updateProjectionMatrix();
@@ -1613,6 +1815,31 @@ function PanoramaStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelec
     event.currentTarget.releasePointerCapture?.(event.pointerId);
   }
 
+  const mountSize = useElementSize(mountRef);
+  const displayPositions = useMemo(() => {
+    if (editing || !mountSize.width || !mountSize.height) return null;
+    const placed = spreadMarkers(
+      hotspots
+        .filter((hotspot) => markerPositions[hotspot.id])
+        .map((hotspot) => {
+          const position = markerPositions[hotspot.id];
+          return {
+            id: hotspot.id,
+            x: (position.x / 100) * mountSize.width,
+            y: (position.y / 100) * mountSize.height,
+            hidden: position.hidden,
+          };
+        }),
+      mountSize.width,
+      mountSize.height,
+    );
+    const percent = {};
+    Object.entries(placed).forEach(([id, point]) => {
+      percent[id] = { x: (point.x / mountSize.width) * 100, y: (point.y / mountSize.height) * 100 };
+    });
+    return percent;
+  }, [editing, hotspots, markerPositions, mountSize.width, mountSize.height]);
+
   if (status === "error") {
     return (
       <div className="panorama-fallback">
@@ -1651,8 +1878,8 @@ function PanoramaStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelec
                 onSelect(hotspot.id);
               }}
               style={{
-                left: `${position?.x ?? 50}%`,
-                top: `${position?.y ?? 50}%`,
+                left: `${displayPositions?.[hotspot.id]?.x ?? position?.x ?? 50}%`,
+                top: `${displayPositions?.[hotspot.id]?.y ?? position?.y ?? 50}%`,
                 opacity: hidden ? 0 : 1,
                 pointerEvents: hidden ? "none" : "auto",
               }}
@@ -2086,7 +2313,7 @@ function ModelStage({ modelUrl, hotspots, selectedId, editing, onAdd, onSelect }
 
 const CHOICE_MARKS = ["①", "②", "③", "④", "⑤"];
 
-function QuizBox({ quiz, solved, onSolve }) {
+function QuizBox({ quiz, solved, onSolve, onHint }) {
   const [answer, setAnswer] = useState("");
   const [result, setResult] = useState(null);
   const [wrongChoices, setWrongChoices] = useState([]);
@@ -2168,7 +2395,10 @@ function QuizBox({ quiz, solved, onSolve }) {
         (showHint ? (
           <p className="quiz-hint">힌트: {quiz.hint}</p>
         ) : (
-          <button type="button" className={`quiz-hint-button ${result === "wrong" ? "emphasis" : ""}`} onClick={() => setShowHint(true)}>
+          <button type="button" className={`quiz-hint-button ${result === "wrong" ? "emphasis" : ""}`} onClick={() => {
+              setShowHint(true);
+              onHint?.();
+            }}>
             힌트 보기
           </button>
         ))}
@@ -2291,7 +2521,7 @@ function HotspotModal({ hotspot, quiz = null, onClose }) {
             </div>
           )}
         </div>
-        {quiz && <QuizBox key={hotspot.id} quiz={hotspot.quiz} solved={quiz.solved} onSolve={quiz.onSolve} />}
+        {quiz && <QuizBox key={hotspot.id} quiz={hotspot.quiz} solved={quiz.solved} onSolve={quiz.onSolve} onHint={quiz.onHint} />}
       </article>
     </div>
   );
@@ -2635,7 +2865,7 @@ function SceneThumb({ scene }) {
   );
 }
 
-function ScenePanel({ scenes, activeSceneId, canEdit, sequential, onToggleSequential, onSelect, onAdd, onRename, onMove, onRemove }) {
+function ScenePanel({ scenes, activeSceneId, canEdit, sequential, onToggleSequential, intro = "", onIntroChange, onSelect, onAdd, onRename, onMove, onRemove }) {
   return (
     <section className="scene-panel">
       <div className="panel-heading">
@@ -2695,6 +2925,19 @@ function ScenePanel({ scenes, activeSceneId, canEdit, sequential, onToggleSequen
         <label className="toggle-row scene-setting">
           <input type="checkbox" checked={sequential} onChange={(event) => onToggleSequential(event.target.checked)} />
           순서대로 진행 (학생 화면에서 장면 바로가기 숨김)
+        </label>
+      )}
+      {canEdit && onIntroChange && (
+        <label className="scene-intro-field">
+          <span>시작 화면 안내문</span>
+          <textarea
+            value={intro}
+            onChange={(event) => onIntroChange(event.target.value)}
+            rows={3}
+            maxLength={400}
+            placeholder="예: 한양 도성에 갇혔어요! 장면마다 숨은 열쇠를 찾아 도성을 빠져나가요."
+          />
+          <small>학생이 처음 열면 이 글과 첫 장면 그림, [듣기]·[시작하기] 버튼이 보여요. 열쇠 문제가 없고 안내문도 비우면 시작 화면이 나오지 않아요.</small>
         </label>
       )}
     </section>
@@ -2844,6 +3087,15 @@ function Editor({ user, authLoading, accessToken }) {
       items.map((scene, index) => {
         const { sequential: _previous, ...settings } = scene.settings || {};
         return { ...scene, settings: index === 0 ? { ...settings, sequential } : settings };
+      }),
+    );
+  }
+
+  function setIntro(intro) {
+    setScenes((items) =>
+      items.map((scene, index) => {
+        const { intro: _previous, ...settings } = scene.settings || {};
+        return { ...scene, settings: index === 0 && intro ? { ...settings, intro } : settings };
       }),
     );
   }
@@ -3117,6 +3369,8 @@ function Editor({ user, authLoading, accessToken }) {
             canEdit={canEdit}
             sequential={isSequentialProject(scenes)}
             onToggleSequential={setSequential}
+            intro={projectIntro(scenes)}
+            onIntroChange={setIntro}
             onSelect={switchScene}
             onAdd={addScene}
             onRename={renameScene}
@@ -3243,6 +3497,261 @@ function Editor({ user, authLoading, accessToken }) {
   );
 }
 
+// ---------- 학생 화면: 시작 화면·탈출 성공 화면 ----------
+// 시작 시각, 힌트 본 문제, 탈출 시각을 탭 단위(sessionStorage)로 둔다. 풀이 기록과 같은 규칙:
+// 새로고침해도 남고 탭을 닫으면 초기화된다. 학생 이름 등 개인 정보는 받지도 저장하지도 않는다.
+function escapeStorageKey(projectId, name) {
+  return `${projectId}:__escape:${name}`;
+}
+
+function readEscapeValue(projectId, name) {
+  try {
+    return sessionStorage.getItem(escapeStorageKey(projectId, name));
+  } catch {
+    return null;
+  }
+}
+
+function writeEscapeValue(projectId, name, value) {
+  try {
+    if (value === null) sessionStorage.removeItem(escapeStorageKey(projectId, name));
+    else sessionStorage.setItem(escapeStorageKey(projectId, name), value);
+  } catch {
+    // 저장할 수 없으면 메모리 상태로만 동작한다.
+  }
+}
+
+function readEscapeState(projectId) {
+  let hints = [];
+  try {
+    const parsed = JSON.parse(readEscapeValue(projectId, "hints") || "[]");
+    if (Array.isArray(parsed)) hints = parsed.filter((item) => typeof item === "string");
+  } catch {
+    hints = [];
+  }
+  return {
+    startedAt: Number(readEscapeValue(projectId, "startedAt")) || null,
+    escapedAt: Number(readEscapeValue(projectId, "escapedAt")) || null,
+    hints,
+  };
+}
+
+function useEscapeSession(projectId) {
+  const [state, setState] = useState(() => readEscapeState(projectId));
+
+  useEffect(() => {
+    setState(readEscapeState(projectId));
+  }, [projectId]);
+
+  const start = useCallback(() => {
+    const now = Date.now();
+    writeEscapeValue(projectId, "startedAt", String(now));
+    setState((current) => ({ ...current, startedAt: current.startedAt || now }));
+  }, [projectId]);
+
+  const markEscaped = useCallback(() => {
+    const now = Date.now();
+    writeEscapeValue(projectId, "escapedAt", String(now));
+    setState((current) => ({ ...current, escapedAt: current.escapedAt || now }));
+  }, [projectId]);
+
+  const markHint = useCallback(
+    (hintKey) => {
+      setState((current) => {
+        if (current.hints.includes(hintKey)) return current;
+        const hints = [...current.hints, hintKey];
+        writeEscapeValue(projectId, "hints", JSON.stringify(hints));
+        return { ...current, hints };
+      });
+    },
+    [projectId],
+  );
+
+  const reset = useCallback(() => {
+    ["startedAt", "escapedAt", "hints"].forEach((name) => writeEscapeValue(projectId, name, null));
+    setState({ startedAt: null, escapedAt: null, hints: [] });
+  }, [projectId]);
+
+  return { ...state, start, markEscaped, markHint, reset };
+}
+
+function projectKeyProgress(scenes, isSolved) {
+  return scenes.reduce(
+    (total, scene) => {
+      const gate = sceneGate(scene, isSolved);
+      return { total: total.total + gate.total, solved: total.solved + gate.solved };
+    },
+    { total: 0, solved: 0 },
+  );
+}
+
+function formatDuration(milliseconds) {
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return "-";
+  const totalSeconds = Math.round(milliseconds / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (!minutes) return `${seconds}초`;
+  return `${minutes}분 ${seconds}초`;
+}
+
+// 듣기 버튼: 브라우저 음성 합성으로 한국어를 읽어 준다. 지원하지 않으면 버튼을 숨긴다.
+function useSpeech() {
+  const supported = typeof window !== "undefined" && "speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
+  const [speaking, setSpeaking] = useState(false);
+
+  const stop = useCallback(() => {
+    if (!supported) return;
+    window.speechSynthesis.cancel();
+    setSpeaking(false);
+  }, [supported]);
+
+  const speak = useCallback(
+    (text) => {
+      if (!supported || !text) return;
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = "ko-KR";
+      utterance.rate = 0.9;
+      const korean = window.speechSynthesis.getVoices().find((voice) => voice.lang?.toLowerCase().startsWith("ko"));
+      if (korean) utterance.voice = korean;
+      utterance.onend = () => setSpeaking(false);
+      utterance.onerror = () => setSpeaking(false);
+      setSpeaking(true);
+      window.speechSynthesis.speak(utterance);
+    },
+    [supported],
+  );
+
+  useEffect(() => stop, [stop]);
+
+  return { supported, speaking, speak, stop };
+}
+
+function StartScreen({ project, intro, totalKeys, onStart }) {
+  const speech = useSpeech();
+  const firstScene = project.scenes[0];
+  const cover = firstScene?.imageUrl && (!firstScene.backgroundType || firstScene.backgroundType === "image") ? firstScene.imageUrl : null;
+  const mission = totalKeys > 0 ? `장면마다 숨은 열쇠 문제를 풀어 문을 열고, 열쇠 ${totalKeys}개를 모두 모아 탈출하세요.` : "";
+  const readAloud = [project.name, intro, mission].filter(Boolean).join(". ");
+
+  function handleStart() {
+    speech.stop();
+    onStart();
+  }
+
+  return (
+    <div className="escape-overlay" role="dialog" aria-modal="true" aria-label="시작 화면">
+      <article className="escape-card start-card">
+        {cover && (
+          <div className="start-cover">
+            <img src={cover} alt="" />
+          </div>
+        )}
+        <div className="escape-card-body">
+          <p className="escape-kicker">
+            <KeyRound size={16} /> 미션
+          </p>
+          <h1>{project.name}</h1>
+          {intro && <p className="start-intro">{intro}</p>}
+          {mission && <p className="start-mission">{mission}</p>}
+          <div className="escape-actions">
+            {speech.supported && readAloud && (
+              <Button variant="secondary" onClick={() => (speech.speaking ? speech.stop() : speech.speak(readAloud))}>
+                {speech.speaking ? <Square size={16} /> : <Volume2 size={16} />} {speech.speaking ? "멈추기" : "듣기"}
+              </Button>
+            )}
+            <Button className="start-button" onClick={handleStart} autoFocus>
+              <Play size={16} /> 시작하기
+            </Button>
+          </div>
+        </div>
+      </article>
+    </div>
+  );
+}
+
+const CONFETTI_COLORS = ["#f59e0b", "#ef4444", "#10b981", "#3b82f6", "#8b5cf6", "#ec4899"];
+
+function EscapeSuccess({ projectName, totalKeys, hintsUsed, duration, onReplay, onClose }) {
+  useEffect(() => {
+    function handleKeyDown(event) {
+      if (event.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  const pieces = useMemo(
+    () =>
+      Array.from({ length: 36 }, (_, index) => ({
+        left: (index * 37) % 100,
+        delay: (index % 12) * 0.12,
+        duration: 2.4 + (index % 5) * 0.35,
+        color: CONFETTI_COLORS[index % CONFETTI_COLORS.length],
+        rotate: (index * 47) % 360,
+      })),
+    [],
+  );
+
+  return (
+    <div className="escape-overlay success-overlay" role="dialog" aria-modal="true" aria-label="탈출 성공" onClick={onClose}>
+      <div className="confetti" aria-hidden="true">
+        {pieces.map((piece, index) => (
+          <span
+            key={index}
+            style={{
+              left: `${piece.left}%`,
+              background: piece.color,
+              animationDelay: `${piece.delay}s`,
+              animationDuration: `${piece.duration}s`,
+              transform: `rotate(${piece.rotate}deg)`,
+            }}
+          />
+        ))}
+      </div>
+      <article className="escape-card success-card" onClick={(event) => event.stopPropagation()}>
+        <div className="escape-card-body">
+          <div className="success-icon">
+            <Trophy size={40} />
+          </div>
+          <h1>탈출 성공!</h1>
+          <p className="success-lead">{projectName}의 모든 문을 열었어요.</p>
+          <dl className="success-stats">
+            <div>
+              <dt>
+                <KeyRound size={16} /> 찾은 열쇠
+              </dt>
+              <dd>
+                {totalKeys}/{totalKeys}개
+              </dd>
+            </div>
+            <div>
+              <dt>
+                <Clock size={16} /> 걸린 시간
+              </dt>
+              <dd>{duration}</dd>
+            </div>
+            <div>
+              <dt>
+                <Lightbulb size={16} /> 힌트 본 문제
+              </dt>
+              <dd>{hintsUsed}개</dd>
+            </div>
+          </dl>
+          <div className="escape-actions">
+            <Button variant="secondary" onClick={onReplay}>
+              <RotateCcw size={16} /> 처음부터 다시
+            </Button>
+            <Button onClick={onClose} autoFocus>
+              <Check size={16} /> 둘러보기
+            </Button>
+          </div>
+        </div>
+      </article>
+    </div>
+  );
+}
+
 function ViewProject() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -3254,11 +3763,48 @@ function ViewProject() {
   const [lockNotice, setLockNotice] = useState(null);
   const mapsKey = useRuntimeGoogleMapsBrowserKey();
   const quizProgress = useQuizProgress(id);
+  const escape = useEscapeSession(id);
+  const [successOpen, setSuccessOpen] = useState(false);
   const scene = project ? project.scenes.find((item) => item.id === activeSceneId) || project.scenes[0] : null;
   const sceneHotspots = useMemo(
     () => (scene ? decorateHotspotsWithLocks(scene, quizProgress.isSolved) : []),
     [scene, quizProgress.isSolved],
   );
+  const keyProgress = useMemo(
+    () => (project ? projectKeyProgress(project.scenes, quizProgress.isSolved) : { total: 0, solved: 0 }),
+    [project, quizProgress.isSolved],
+  );
+  const intro = project ? projectIntro(project.scenes).trim() : "";
+  const hasStartScreen = Boolean(project) && (Boolean(intro) || keyProgress.total > 0);
+  const sceneIndexForEffects = project && scene ? project.scenes.findIndex((item) => item.id === scene.id) : -1;
+  const isLastScene = Boolean(project) && sceneIndexForEffects === project.scenes.length - 1;
+  const allKeysSolved = keyProgress.total > 0 && keyProgress.solved >= keyProgress.total;
+
+  // 시작 화면이 없는 작품은 열자마자 시작한 것으로 친다.
+  useEffect(() => {
+    if (project && !hasStartScreen && !escape.startedAt) escape.start();
+  }, [project, hasStartScreen, escape.startedAt, escape.start]);
+
+  // 열쇠를 모두 모으고 마지막 장면에 오면 탈출 성공.
+  useEffect(() => {
+    if (!allKeysSolved || !isLastScene || escape.escapedAt) return;
+    escape.markEscaped();
+    setSuccessOpen(true);
+  }, [allKeysSolved, isLastScene, escape.escapedAt, escape.markEscaped]);
+
+  // 지금 장면의 팝업 그림, 문으로 이어진 장면과 다음 두 장면의 배경을 미리 받아 둔다.
+  useEffect(() => {
+    if (!project || !scene) return;
+    preloadSceneMedia(scene);
+    const targets = new Set(scene.hotspots.map((hotspot) => hotspot.targetSceneId).filter(Boolean));
+    project.scenes.slice(sceneIndexForEffects + 1, sceneIndexForEffects + 3).forEach((item) => targets.add(item.id));
+    project.scenes
+      .filter((item) => targets.has(item.id))
+      .forEach((item) => {
+        preloadSceneBackground(item);
+        preloadSceneMedia(item);
+      });
+  }, [project, scene, sceneIndexForEffects]);
 
   useEffect(() => {
     if (!id) {
@@ -3299,6 +3845,16 @@ function ViewProject() {
     setActiveSceneId(nextId);
   }
 
+  function replay() {
+    quizProgress.reset();
+    escape.reset();
+    setSuccessOpen(false);
+    setActiveId(null);
+    setActiveSceneId(scenes[0].id);
+  }
+
+  const showStart = hasStartScreen && !escape.startedAt;
+
   function handleHotspotSelect(hotspotId) {
     const hotspot = scene.hotspots.find((item) => item.id === hotspotId);
     if (hotspot?.contentType === "scene") {
@@ -3334,8 +3890,18 @@ function ViewProject() {
               {sceneIndex + 1} / {scenes.length} · {scene.name}
             </span>
           )}
+          {keyProgress.total > 0 && (
+            <span className={`viewer-key-progress ${allKeysSolved ? "done" : ""}`} aria-label={`열쇠 ${keyProgress.solved}/${keyProgress.total}개`}>
+              <KeyRound size={14} /> {keyProgress.solved}/{keyProgress.total}
+            </span>
+          )}
         </div>
         <div className="viewer-actions">
+          {escape.escapedAt && !successOpen && (
+            <Button variant="ghost" onClick={() => setSuccessOpen(true)}>
+              <Trophy size={16} /> 결과
+            </Button>
+          )}
           {!sequential && scenes.length > 1 && sceneIndex > 0 && (
             <Button variant="ghost" onClick={() => goToScene(scenes[0].id)}>
               <Layers size={16} /> 첫 장면
@@ -3350,7 +3916,7 @@ function ViewProject() {
         </div>
       </header>
       <section className="view-canvas">
-        <div className="stage-stack">
+        <div className="stage-stack scene-enter" key={scene.id}>
           {!scene.imageUrl ? (
             <div className="stage empty-scene">이 장면에는 아직 배경이 없습니다.</div>
           ) : scene.backgroundType === "360" ? (
@@ -3386,7 +3952,11 @@ function ViewProject() {
           hotspot={active}
           quiz={
             isQuizHotspot(active)
-              ? { solved: quizProgress.isSolved(scene.id, active.id), onSolve: () => quizProgress.markSolved(scene.id, active.id) }
+              ? {
+                  solved: quizProgress.isSolved(scene.id, active.id),
+                  onSolve: () => quizProgress.markSolved(scene.id, active.id),
+                  onHint: () => escape.markHint(`${scene.id}:${active.id}`),
+                }
               : null
           }
           onClose={() => setActiveId(null)}
@@ -3394,6 +3964,17 @@ function ViewProject() {
       )}
       {lockNotice && <LockNotice gate={lockNotice} onClose={() => setLockNotice(null)} />}
       {shareUrl && <ShareLinkModal title="보기 링크 공유" url={shareUrl} onClose={() => setShareUrl("")} />}
+      {showStart && <StartScreen project={project} intro={intro} totalKeys={keyProgress.total} onStart={escape.start} />}
+      {successOpen && escape.escapedAt && (
+        <EscapeSuccess
+          projectName={project.name}
+          totalKeys={keyProgress.total}
+          hintsUsed={escape.hints.length}
+          duration={escape.startedAt ? formatDuration(escape.escapedAt - escape.startedAt) : "-"}
+          onReplay={replay}
+          onClose={() => setSuccessOpen(false)}
+        />
+      )}
     </main>
   );
 }
