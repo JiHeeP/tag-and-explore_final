@@ -2417,3 +2417,53 @@ a {
     display: none;
   }
 }
+
+/* 작품 불러오기 */
+.import-modal {
+  width: min(92vw, 720px);
+}
+
+.import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.import-actions .button {
+  align-items: center;
+  display: inline-flex;
+  gap: 7px;
+  text-decoration: none;
+}
+
+.import-report {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  line-height: 1.6;
+  margin: 16px 0 0;
+  padding: 14px 16px;
+}
+
+.import-report.error {
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+
+.import-report.warning {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.import-report p {
+  margin: 4px 0 0;
+}
+
+.import-report ul {
+  margin: 8px 0 0;
+  max-height: 32vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding-left: 20px;
+}
