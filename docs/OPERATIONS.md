@@ -205,8 +205,9 @@ The site still serves the static bundle in `recovered-deploy/`. After editing
 ./scripts/sync-deploy.sh
 ```
 
-It builds `source-restored/`, copies the new `index-*.js` / `index-*.css` into
-`recovered-deploy/assets/`, and updates the bundle names in `index.html`,
+It builds `source-restored/`, copies every built file into `recovered-deploy/assets/`
+(the 360° and 3D viewers are separate files that load only when a scene needs them;
+do not delete older files, because tabs that are already open may still request them), and updates the bundle names in `index.html`,
 `recovered-deploy/index.html`, and `view/*/index.html`. Commit all of them
 together. Every branch push gets a Vercel preview at
 `dist-git-<branch-with-dashes>-jiheeparks-projects.vercel.app`.
