@@ -4,11 +4,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-(cd source-restored && npm run build)
+(cd source-restored && npm run build -- --base=/recovered-deploy/)
 
-js=$(cd source-restored/dist/assets && ls index-*.js)
-css=$(cd source-restored/dist/assets && ls index-*.css)
-cp "source-restored/dist/assets/$js" "source-restored/dist/assets/$css" recovered-deploy/assets/
+# 시작 파일은 빌드된 HTML에서 읽는다. 나머지는 필요할 때 받는 파일이라 함께 복사만 한다.
+# 이전 파일은 지우지 않는다: 이미 열려 있는 탭이 예전 파일을 나중에 받을 수 있다.
+js=$(grep -oE 'index-[A-Za-z0-9_-]+\.js' source-restored/dist/index.html | head -1)
+css=$(grep -oE 'index-[A-Za-z0-9_-]+\.css' source-restored/dist/index.html | head -1)
+cp source-restored/dist/assets/* recovered-deploy/assets/
 
 for html in index.html recovered-deploy/index.html view/*/index.html; do
   sed -i -E \

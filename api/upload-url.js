@@ -5,6 +5,7 @@ const {
   getPublicUrl,
   isAllowedMimeType,
 } = require("./r2");
+const { requireAuthenticatedUser } = require("./maps-auth");
 
 function json(res, statusCode, body) {
   res.statusCode = statusCode;
@@ -28,23 +29,23 @@ module.exports = async function handler(req, res) {
   }
 
   try {
+    const user = await requireAuthenticatedUser(req);
     const body = await readJsonBody(req);
-    const fileName = typeof body.fileName === "string" ? body.fileName : "upload.bin";
-    const contentType = typeof body.contentType === "string" ? body.contentType : "application/octet-stream";
+    const contentType = typeof body.contentType === "string" ? body.contentType : "";
     const size = Number(body.size);
 
-    if (!Number.isFinite(size) || size <= 0) return json(res, 400, { error: "Missing file size" });
+    if (!Number.isSafeInteger(size) || size <= 0) return json(res, 400, { error: "Missing file size" });
     if (size > MAX_DIRECT_UPLOAD_BYTES) return json(res, 413, { error: "Upload is too large" });
     if (!isAllowedMimeType(contentType)) return json(res, 400, { error: "Unsupported file type" });
 
-    const key = createObjectKey(fileName, contentType);
+    const key = createObjectKey(user.id, contentType);
 
     return json(res, 200, {
       key,
-      uploadUrl: createPresignedPutUrl({ key, contentType }),
+      uploadUrl: createPresignedPutUrl({ key, contentType, contentLength: size }),
       url: getPublicUrl(key),
     });
   } catch (error) {
-    return json(res, 500, { error: error instanceof Error ? error.message : "Could not prepare upload" });
+    return json(res, error.statusCode || 500, { error: error instanceof Error ? error.message : "Could not prepare upload" });
   }
 };

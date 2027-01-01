@@ -81,6 +81,11 @@ R2_BUCKET
 R2_PUBLIC_BASE_URL
 ```
 
+`/api/upload` and `/api/upload-url` require a logged-in Supabase user (`Authorization: Bearer <access token>`).
+Allowed types: JPG, PNG, WebP, GIF, AVIF, BMP, GLB, GLTF. SVG is refused because it can carry scripts. The list lives in
+both `api/r2.js` and `source-restored/src/main.jsx`; change them together. New files are stored under
+`uploads/<user id>/<date>/`. Older files stay where they are.
+
 Never put `R2_SECRET_ACCESS_KEY` in frontend code. The browser uploads through `/api/upload`, and that server function sends the file to R2.
 
 ## Login-based project ownership
@@ -200,8 +205,9 @@ The site still serves the static bundle in `recovered-deploy/`. After editing
 ./scripts/sync-deploy.sh
 ```
 
-It builds `source-restored/`, copies the new `index-*.js` / `index-*.css` into
-`recovered-deploy/assets/`, and updates the bundle names in `index.html`,
+It builds `source-restored/`, copies every built file into `recovered-deploy/assets/`
+(the 360° and 3D viewers are separate files that load only when a scene needs them;
+do not delete older files, because tabs that are already open may still request them), and updates the bundle names in `index.html`,
 `recovered-deploy/index.html`, and `view/*/index.html`. Commit all of them
 together. Every branch push gets a Vercel preview at
 `dist-git-<branch-with-dashes>-jiheeparks-projects.vercel.app`.

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { createClient } from "@supabase/supabase-js";
@@ -11,18 +11,14 @@ import {
   ChevronRight,
   ChevronDown,
   ChevronUp,
-  CircleDot,
   Clock,
   Copy,
-  DoorOpen,
   Eye,
   FileImage,
   Globe2,
-  Info,
   KeyRound,
   Layers,
   Lightbulb,
-  Link as LinkIcon,
   Lock,
   LogOut,
   MapPinned,
@@ -40,10 +36,6 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import GoogleStreetViewImportModal from "./components/GoogleStreetViewImportModal";
 import {
   STREETVIEW_BACKGROUND_TYPE,
   STREETVIEW_DYNAMIC_PROVIDER,
@@ -54,7 +46,62 @@ import {
   projectStreetViewHotspot,
   streetViewPointFromScreen,
 } from "./lib/streetview";
+import { HotspotMarker, ImageStage, defaultColor, icons } from "./stages/shared";
 import "./styles.css";
+
+// three.js(약 0.6MB)가 들어가는 화면은 360°·3D 장면이 있을 때만 받는다.
+const importPanoramaStage = () => import("./stages/PanoramaStage");
+const importModelStage = () => import("./stages/ModelStage");
+const LazyPanoramaStage = lazy(importPanoramaStage);
+const LazyModelStage = lazy(importModelStage);
+const LazyStreetViewImportModal = lazy(() => import("./components/GoogleStreetViewImportModal"));
+
+// 나눠 받는 파일을 못 받았을 때 화면 전체가 사라지지 않게 한다.
+class ChunkBoundary extends React.Component {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="stage empty-scene" role="alert">
+        <div>
+          <p>화면을 불러오지 못했습니다. 인터넷 연결을 확인해 주세요.</p>
+          <Button variant="secondary" onClick={() => window.location.reload()}>
+            다시 불러오기
+          </Button>
+        </div>
+      </div>
+    );
+  }
+}
+
+function StageLoader({ children }) {
+  return (
+    <ChunkBoundary>
+      <Suspense fallback={<div className="stage empty-scene">장면을 불러오는 중입니다...</div>}>{children}</Suspense>
+    </ChunkBoundary>
+  );
+}
+
+function PanoramaStage(props) {
+  return (
+    <StageLoader>
+      <LazyPanoramaStage {...props} />
+    </StageLoader>
+  );
+}
+
+function ModelStage(props) {
+  return (
+    <StageLoader>
+      <LazyModelStage {...props} />
+    </StageLoader>
+  );
+}
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || "https://bnpxshdnckyubwgkwmpx.supabase.co";
 const supabaseKey =
@@ -68,17 +115,7 @@ const googleMapsBrowserKey = import.meta.env.VITE_GOOGLE_MAPS_BROWSER_KEY || imp
 const publicGalleryOwnerId =
   import.meta.env.VITE_PUBLIC_GALLERY_OWNER_ID || "90276ea9-4119-4067-ace3-6da725d9f885";
 
-const defaultColor = "#7c3aed";
 const markerColors = ["#7c3aed", "#2563eb", "#0891b2", "#16a34a", "#f59e0b", "#ef4444", "#ec4899", "#111827"];
-const icons = [
-  { value: "info", label: "Info", icon: Info },
-  { value: "link", label: "Link", icon: LinkIcon },
-  { value: "sparkle", label: "Sparkle", icon: Sparkles },
-  { value: "target", label: "Target", icon: CircleDot },
-  { value: "door", label: "장면 이동", icon: DoorOpen },
-  { value: "key", label: "열쇠", icon: KeyRound },
-];
-
 function normalizeHotspots(hotspots = []) {
   return hotspots.map((hotspot, index) => {
     const mediaItems = Array.isArray(hotspot.mediaItems)
@@ -372,7 +409,7 @@ function projectFromRow(row) {
     backgroundType: first.backgroundType,
     ownerId: row.owner_id || null,
     createdAt: new Date(row.created_at).getTime(),
-    viewCount: Number(row.view_count) || 0,
+    viewCount: null, // null = 모름(화면에 표시하지 않음). withProjectViewCounts가 채운다.
     lastViewedAt: row.last_viewed_at ? new Date(row.last_viewed_at).getTime() : null,
     ...pickSourceMetadata(first),
   };
@@ -442,8 +479,8 @@ async function listPublicGalleryProjects() {
     .eq("owner_id", publicGalleryOwnerId)
     .order("created_at", { ascending: false });
   if (error) return [];
-  const projects = (data || []).map(projectFromRow);
-  return withProjectViewCounts(projects);
+  // 조회수는 소유자만 읽을 수 있다(RLS). 비로그인 조회는 오류 없이 빈 목록이 와서 0회로 보이므로 묻지 않는다.
+  return (data || []).map(projectFromRow);
 }
 
 async function loadProject(id) {
@@ -608,7 +645,29 @@ async function shrinkImage(file, maxSide) {
   }
 }
 
+// api/r2.js의 허용 목록과 같아야 한다.
+const UPLOADABLE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/bmp",
+  "model/gltf-binary",
+  "model/gltf+json",
+]);
+const UPLOAD_LOGIN_MESSAGE = "로그인이 만료되었습니다. 다시 로그인한 뒤 업로드해 주세요.";
+
 async function uploadFile(originalFile, { maxSide = 0 } = {}) {
+  if (!UPLOADABLE_TYPES.has(getUploadContentType(originalFile))) {
+    throw new Error("올릴 수 없는 파일 형식입니다. 그림은 JPG, PNG, WebP, GIF로 바꿔서 올려 주세요.");
+  }
+  // getSession은 만료된 토큰을 새로 받아 준다.
+  const { data: auth } = await supabase.auth.getSession();
+  const accessToken = auth.session?.access_token;
+  if (!accessToken) throw new Error(UPLOAD_LOGIN_MESSAGE);
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` };
+
   const file = await shrinkImage(originalFile, maxSide);
   const contentType = getUploadContentType(file);
   const shouldUploadDirectly = file.size > DIRECT_UPLOAD_THRESHOLD || /\.(glb|gltf)$/i.test(file.name);
@@ -616,14 +675,14 @@ async function uploadFile(originalFile, { maxSide = 0 } = {}) {
   if (shouldUploadDirectly) {
     const ticketResponse = await fetch("/api/upload-url", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
-        fileName: file.name,
         contentType,
         size: file.size,
       }),
     });
     const ticket = await ticketResponse.json().catch(() => ({}));
+    if (ticketResponse.status === 401) throw new Error(UPLOAD_LOGIN_MESSAGE);
     if (!ticketResponse.ok || !ticket.uploadUrl || !ticket.url) {
       throw new Error(ticket.error || "Could not prepare upload.");
     }
@@ -648,14 +707,14 @@ async function uploadFile(originalFile, { maxSide = 0 } = {}) {
   });
   const response = await fetch("/api/upload", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
-      fileName: file.name,
       contentType,
       base64,
     }),
   });
   const result = await response.json().catch(() => ({}));
+  if (response.status === 401) throw new Error(UPLOAD_LOGIN_MESSAGE);
   if (!response.ok || !result.url) throw new Error(result.error || "Upload failed.");
   return result.url;
 }
@@ -766,8 +825,6 @@ function MediaImage({ src, alt }) {
 
 // ---------- 학생 화면: 미리 불러오기 ----------
 // 장면을 넘길 때 배경·팝업 그림이 빈 상자로 남지 않도록, 보기 화면에서 미리 받아 둔다.
-// 360° 배경은 three.js 캐시(THREE.Cache)에 넣어 두면 TextureLoader가 같은 주소를 다시 받지 않는다.
-THREE.Cache.enabled = true;
 const preloadedUrls = new Set();
 const preloadedImages = [];
 
@@ -780,18 +837,11 @@ function preloadImage(url) {
   preloadedImages.push(image);
 }
 
-function preloadPanorama(url) {
-  const first = url ? panoramaImageCandidates(url)[0] : null;
-  if (!first || preloadedUrls.has(first)) return;
-  preloadedUrls.add(first);
-  const loader = new THREE.ImageLoader();
-  loader.setCrossOrigin("anonymous");
-  loader.load(first, undefined, undefined, () => preloadedUrls.delete(first));
-}
-
 function preloadSceneBackground(scene) {
   if (!scene?.imageUrl) return;
-  if (scene.backgroundType === "360") preloadPanorama(scene.imageUrl);
+  if (scene.backgroundType === "360") {
+    importPanoramaStage().then((module) => module.preloadPanorama(scene.imageUrl)).catch(() => {});
+  } else if (scene.backgroundType === "glb") importModelStage().catch(() => {});
   else if (!scene.backgroundType || scene.backgroundType === "image") preloadImage(scene.imageUrl);
 }
 
@@ -799,123 +849,6 @@ function preloadSceneMedia(scene) {
   (scene?.hotspots || []).forEach((hotspot) => {
     if (hotspot.contentType === "gallery") (hotspot.mediaItems || []).forEach((item) => preloadImage(item.url));
   });
-}
-
-// ---------- 학생 화면: 마커 겹침 풀기 ----------
-// 핫스팟이 서로 겹치면 위에 있는 것만 눌려서 문(장면 이동)을 못 누르는 일이 생긴다.
-// 보기 화면에서는 가까운 마커끼리 밀어 띄우고, 화면 끝에 걸린 마커는 안쪽으로 들인다.
-// 저장된 좌표는 바꾸지 않고 화면에 그리는 위치만 바꾼다.
-const MARKER_MIN_GAP = 46;
-const MARKER_EDGE_MARGIN = 24;
-
-function spreadMarkers(points, width, height) {
-  const result = {};
-  if (!width || !height) {
-    points.forEach((point) => {
-      result[point.id] = { x: point.x, y: point.y };
-    });
-    return result;
-  }
-  const items = points.map((point) => ({ ...point }));
-  const visible = items.filter((item) => !item.hidden);
-  for (let pass = 0; pass < 8; pass += 1) {
-    let moved = false;
-    for (let i = 0; i < visible.length; i += 1) {
-      for (let j = i + 1; j < visible.length; j += 1) {
-        const a = visible[i];
-        const b = visible[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let distance = Math.hypot(dx, dy);
-        if (distance >= MARKER_MIN_GAP) continue;
-        if (distance < 0.5) {
-          // 완전히 같은 자리면 순서에 따라 정해진 방향으로 벌린다.
-          const angle = (j * 2.399963) % (Math.PI * 2);
-          dx = Math.cos(angle);
-          dy = Math.sin(angle);
-          distance = 1;
-        }
-        const push = (MARKER_MIN_GAP - distance) / 2;
-        const ux = dx / distance;
-        const uy = dy / distance;
-        a.x -= ux * push;
-        a.y -= uy * push;
-        b.x += ux * push;
-        b.y += uy * push;
-        moved = true;
-      }
-    }
-    visible.forEach((item) => {
-      item.x = Math.max(MARKER_EDGE_MARGIN, Math.min(width - MARKER_EDGE_MARGIN, item.x));
-      item.y = Math.max(MARKER_EDGE_MARGIN, Math.min(height - MARKER_EDGE_MARGIN, item.y));
-    });
-    if (!moved) break;
-  }
-  items.forEach((item) => {
-    result[item.id] = { x: item.x, y: item.y };
-  });
-  return result;
-}
-
-function useElementSize(ref) {
-  const [size, setSize] = useState({ width: 0, height: 0 });
-  useEffect(() => {
-    const element = ref.current;
-    if (!element || typeof ResizeObserver === "undefined") return undefined;
-    const update = () => setSize({ width: element.clientWidth, height: element.clientHeight });
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [ref]);
-  return size;
-}
-
-// ---------- 360°: 위·아래 빈 곳 찾기 ----------
-// 휴대폰으로 찍은 360° 사진은 하늘·바닥이 하얗거나 투명하게 비어 있는 경우가 많다.
-// 비어 있는 줄을 찾아, 그 부분이 화면에 들어오지 않을 만큼만 위아래로 볼 수 있게 한다.
-function detectPanoramaLatLimits(image) {
-  const full = { top: Math.PI / 2, bottom: -Math.PI / 2 };
-  try {
-    const width = 256;
-    const height = 128;
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-    if (!context) return full;
-    context.drawImage(image, 0, 0, width, height);
-    const { data } = context.getImageData(0, 0, width, height);
-    const isBlankRow = (row) => {
-      let sum = 0;
-      let sumSquares = 0;
-      let alpha = 0;
-      for (let x = 0; x < width; x += 1) {
-        const offset = (row * width + x) * 4;
-        const luminance = 0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2];
-        sum += luminance;
-        sumSquares += luminance * luminance;
-        alpha += data[offset + 3];
-      }
-      const mean = sum / width;
-      const deviation = Math.sqrt(Math.max(0, sumSquares / width - mean * mean));
-      if (alpha / width < 16) return true;
-      return deviation < 5 && (mean > 238 || mean < 10);
-    };
-    let topRow = 0;
-    while (topRow < height && isBlankRow(topRow)) topRow += 1;
-    let bottomRow = height - 1;
-    while (bottomRow > topRow && isBlankRow(bottomRow)) bottomRow -= 1;
-    const minBlankRows = Math.ceil(height * 0.03);
-    const top = topRow >= minBlankRows ? Math.PI / 2 - ((topRow + 1) / height) * Math.PI : full.top;
-    const blankBottom = height - 1 - bottomRow;
-    const bottom = blankBottom >= minBlankRows ? Math.PI / 2 - (bottomRow / height) * Math.PI : full.bottom;
-    if (top - bottom < THREE.MathUtils.degToRad(20)) return full;
-    return { top, bottom };
-  } catch {
-    // CORS 등으로 픽셀을 읽을 수 없으면 제한 없이 둔다.
-    return full;
-  }
 }
 
 function Button({ variant = "primary", className = "", ...props }) {
@@ -994,12 +927,17 @@ function ShareLinkModal({ title = "공유 링크", url, onClose }) {
   );
 }
 
-function useRuntimeGoogleMapsBrowserKey(accessToken) {
+function hasStreetViewScene(scenes = []) {
+  return scenes.some((scene) => scene.backgroundType === STREETVIEW_BACKGROUND_TYPE);
+}
+
+// enabled가 켜질 때만 키를 받는다. Street View가 없는 작품은 호출하지 않는다.
+function useRuntimeGoogleMapsBrowserKey({ enabled, accessToken = "" }) {
   const [apiKey, setApiKey] = useState(googleMapsBrowserKey);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (apiKey) return;
+    if (!enabled || apiKey) return;
     let cancelled = false;
     const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
     fetch("/api/maps-browser-key", { headers })
@@ -1014,7 +952,7 @@ function useRuntimeGoogleMapsBrowserKey(accessToken) {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, apiKey]);
+  }, [accessToken, apiKey, enabled]);
 
   return { apiKey, error };
 }
@@ -1198,6 +1136,19 @@ function AppHeader({ children }) {
       </Link>
       {children}
     </header>
+  );
+}
+
+// 3D 모델(.glb)과 Street View 주소는 <img>로 그릴 수 없어 아이콘으로 보여 준다.
+function ProjectThumb({ project }) {
+  const [failed, setFailed] = useState(false);
+  if (isPictureScene(project) && !failed) return <img src={project.imageUrl} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />;
+  const Icon = sceneTypeIcon(project.backgroundType);
+  return (
+    <div className="project-thumb">
+      <Icon size={40} aria-hidden="true" />
+      {SCENE_TYPE_LABELS[project.backgroundType] && <span>{SCENE_TYPE_LABELS[project.backgroundType]}</span>}
+    </div>
   );
 }
 
@@ -1386,15 +1337,17 @@ function Home({ user, authLoading }) {
                     <span>선택</span>
                   </label>
                 )}
-                <img src={project.imageUrl || "/placeholder.svg"} alt="" />
-                <div>
+                <ProjectThumb project={project} />
+                <div className="project-card-body">
                   <h3>{project.name}</h3>
                   <p>
                     {project.scenes.length > 1
                       ? `장면 ${project.scenes.length}개 · 핫스팟 ${countHotspots(project.scenes)}개`
                       : `${project.hotspots.length}개 핫스팟 · ${project.backgroundType}`}
                   </p>
-                  <p className="project-views">조회 {project.viewCount.toLocaleString("ko-KR")}회</p>
+                  {project.viewCount != null && (
+                    <p className="project-views">조회 {project.viewCount.toLocaleString("ko-KR")}회</p>
+                  )}
                   {!manageMode && (
                     <div className="row">
                       {user && (
@@ -1416,480 +1369,6 @@ function Home({ user, authLoading }) {
         )}
       </section>
     </main>
-  );
-}
-
-function HotspotMarker({ hotspot, selected, onClick, style, ...props }) {
-  const { lockState } = hotspot;
-  const isNumber = hotspot.markerMode === "number";
-  const Icon =
-    lockState === "locked" ? Lock : lockState === "open" ? DoorOpen : icons.find((item) => item.value === hotspot.icon)?.icon || Info;
-  const BadgeIcon =
-    lockState === "solved"
-      ? Check
-      : lockState === "key" && (isNumber || hotspot.icon !== "key")
-        ? KeyRound
-        : lockState === "locked" && isNumber
-          ? Lock
-          : null;
-  const title = hotspot.title || "Hotspot";
-  return (
-    <button
-      className={`marker ${selected ? "selected" : ""} ${lockState ? `marker-${lockState}` : ""}`}
-      onClick={onClick}
-      style={{ "--marker": hotspot.markerColor || defaultColor, ...style }}
-      title={lockState === "locked" ? `${title} (잠김)` : lockState === "solved" ? `${title} (해결)` : title}
-      {...props}
-    >
-      {isNumber ? hotspot.markerNumber : <Icon size={18} />}
-      {BadgeIcon && (
-        <span className="marker-badge" aria-hidden="true">
-          <BadgeIcon size={11} strokeWidth={3} />
-        </span>
-      )}
-    </button>
-  );
-}
-
-function ImageStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelect, onMove }) {
-  const ref = useRef(null);
-  const imageRef = useRef(null);
-  const [draggingId, setDraggingId] = useState(null);
-  // 틀이 이미지 크기에 맞춰지므로, 이미지를 받기 전에는 자리만 잡아 둔다.
-  const [loadedUrl, setLoadedUrl] = useState(null);
-  const imageReady = loadedUrl === imageUrl;
-  const imageSize = useElementSize(imageRef);
-  // 보기 화면에서만 겹친 마커를 벌리고 화면 끝 마커를 안쪽으로 들인다. 편집 화면은 저장 좌표 그대로.
-  const displayPositions = useMemo(() => {
-    if (editing || !imageSize.width || !imageSize.height) return null;
-    const placed = spreadMarkers(
-      hotspots.map((hotspot) => ({
-        id: hotspot.id,
-        x: (hotspot.x / 100) * imageSize.width,
-        y: (hotspot.y / 100) * imageSize.height,
-      })),
-      imageSize.width,
-      imageSize.height,
-    );
-    const percent = {};
-    Object.entries(placed).forEach(([id, point]) => {
-      percent[id] = { x: (point.x / imageSize.width) * 100, y: (point.y / imageSize.height) * 100 };
-    });
-    return percent;
-  }, [editing, hotspots, imageSize.width, imageSize.height]);
-
-  function positionFromPoint(clientX, clientY) {
-    const target = imageRef.current || ref.current;
-    const rect = target.getBoundingClientRect();
-    return {
-      x: Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100)),
-      y: Math.max(0, Math.min(100, ((clientY - rect.top) / rect.height) * 100)),
-    };
-  }
-
-  function handleClick(event) {
-    if (!editing || event.target.closest?.(".marker")) return;
-    const { x, y } = positionFromPoint(event.clientX, event.clientY);
-    onAdd(x, y);
-  }
-
-  function handleMarkerPointerDown(event, id) {
-    if (!editing) return;
-    event.stopPropagation();
-    setDraggingId(id);
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-  }
-
-  function handleMarkerPointerMove(event, id) {
-    if (!editing || draggingId !== id) return;
-    event.stopPropagation();
-    const { x, y } = positionFromPoint(event.clientX, event.clientY);
-    onMove(id, x, y);
-  }
-
-  function handleMarkerPointerUp(event, id) {
-    if (!editing || draggingId !== id) return;
-    event.stopPropagation();
-    setDraggingId(null);
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-  }
-
-  return (
-    <div className={`stage image-stage ${imageReady ? "" : "is-loading"}`} ref={ref} onClick={handleClick}>
-      {editing && <div className="stage-hint">이미지를 클릭해 핫스팟 추가</div>}
-      {!imageReady && <div className="model-overlay-message">장면을 불러오는 중입니다...</div>}
-      <img
-        ref={imageRef}
-        src={imageUrl}
-        alt=""
-        draggable={false}
-        onLoad={() => setLoadedUrl(imageUrl)}
-        onError={() => setLoadedUrl(imageUrl)}
-      />
-      {imageReady && hotspots.map((hotspot) => (
-        <HotspotMarker
-          key={hotspot.id}
-          hotspot={hotspot}
-          selected={selectedId === hotspot.id}
-          onPointerDown={(event) => handleMarkerPointerDown(event, hotspot.id)}
-          onPointerMove={(event) => handleMarkerPointerMove(event, hotspot.id)}
-          onPointerUp={(event) => handleMarkerPointerUp(event, hotspot.id)}
-          onPointerCancel={() => setDraggingId(null)}
-          onClick={(event) => {
-            event.stopPropagation();
-            onSelect(hotspot.id);
-          }}
-          style={{ left: `${displayPositions?.[hotspot.id]?.x ?? hotspot.x}%`, top: `${displayPositions?.[hotspot.id]?.y ?? hotspot.y}%` }}
-        />
-      ))}
-    </div>
-  );
-}
-
-// 360° 파노라마: 저장 좌표 x,y(%)는 equirectangular 이미지 위의 위치 그대로다.
-// x는 가로 0~360°, y는 위(0%)에서 아래(100%)까지. 반전된 구(three.js SphereGeometry)의
-// UV와 같은 규칙이라 텍스처와 핫스팟이 같은 지점에 놓인다.
-function panoramaDirection(x, y) {
-  const phi = (x / 100) * Math.PI * 2;
-  const theta = (y / 100) * Math.PI;
-  return new THREE.Vector3(Math.cos(phi) * Math.sin(theta), Math.cos(theta), Math.sin(phi) * Math.sin(theta));
-}
-
-function panoramaPercent(direction) {
-  const unit = direction.clone().normalize();
-  let phi = Math.atan2(unit.z, unit.x);
-  if (phi < 0) phi += Math.PI * 2;
-  const theta = Math.acos(Math.max(-1, Math.min(1, unit.y)));
-  return { x: (phi / (Math.PI * 2)) * 100, y: (theta / Math.PI) * 100 };
-}
-
-function withCacheBust(url) {
-  return `${url}${url.includes("?") ? "&" : "?"}pano=1`;
-}
-
-// WebGL 텍스처는 CORS가 필요하다. 먼저 우리 사이트의 /api/pano-image를 거쳐 받고(같은 출처라 CORS 불필요),
-// 안 되면 원본 주소, 캐시를 피한 원본 주소 순서로 시도한다.
-function panoramaImageCandidates(url) {
-  const candidates = [];
-  if (/^https:\/\//i.test(url)) candidates.push(`/api/pano-image?url=${encodeURIComponent(url)}`);
-  candidates.push(url, withCacheBust(url));
-  return candidates;
-}
-
-const PANORAMA_MIN_FOV = 30;
-const PANORAMA_MAX_FOV = 90;
-
-function PanoramaStage({ imageUrl, hotspots, selectedId, editing, onAdd, onSelect, onMove }) {
-  const stageRef = useRef(null);
-  const mountRef = useRef(null);
-  const cameraRef = useRef(null);
-  const viewRef = useRef({ lon: Math.PI, lat: 0, fov: 75, limits: { top: Math.PI / 2, bottom: -Math.PI / 2 } });
-  const hotspotsRef = useRef(hotspots);
-  const pointersRef = useRef(new Map());
-  const gestureRef = useRef(null);
-  const markerPositionsRef = useRef({});
-  const [markerPositions, setMarkerPositions] = useState({});
-  const [status, setStatus] = useState("loading");
-  const [draggingId, setDraggingId] = useState(null);
-
-  useEffect(() => {
-    hotspotsRef.current = hotspots;
-  }, [hotspots]);
-
-  function percentFromClientPoint(clientX, clientY) {
-    const camera = cameraRef.current;
-    const mount = mountRef.current;
-    if (!camera || !mount) return null;
-    const rect = mount.getBoundingClientRect();
-    const pointer = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -(((clientY - rect.top) / rect.height) * 2 - 1));
-    const raycaster = new THREE.Raycaster();
-    raycaster.setFromCamera(pointer, camera);
-    return panoramaPercent(raycaster.ray.direction);
-  }
-
-  useEffect(() => {
-    setStatus("loading");
-    setMarkerPositions({});
-    markerPositionsRef.current = {};
-    const mount = mountRef.current;
-    let renderer;
-    try {
-      renderer = new THREE.WebGLRenderer({ antialias: true });
-    } catch {
-      setStatus("error");
-      return undefined;
-    }
-    const view = viewRef.current;
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(view.fov, (mount.clientWidth || 800) / (mount.clientHeight || 480), 0.1, 1100);
-    cameraRef.current = camera;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(mount.clientWidth || 800, mount.clientHeight || 480);
-    mount.appendChild(renderer.domElement);
-
-    const geometry = new THREE.SphereGeometry(500, 64, 40);
-    geometry.scale(-1, 1, 1);
-    const material = new THREE.MeshBasicMaterial({ color: 0xf4f5f7 });
-    scene.add(new THREE.Mesh(geometry, material));
-
-    let disposed = false;
-    let texture = null;
-    const loader = new THREE.TextureLoader();
-    loader.setCrossOrigin("anonymous");
-    const applyTexture = (loaded) => {
-      if (disposed) {
-        loaded.dispose();
-        return;
-      }
-      texture = loaded;
-      view.limits = detectPanoramaLatLimits(loaded.image);
-      texture.colorSpace = THREE.SRGBColorSpace;
-      material.map = texture;
-      material.color.set(0xffffff);
-      material.needsUpdate = true;
-      setStatus("ready");
-    };
-    const candidates = panoramaImageCandidates(imageUrl);
-    const tryLoad = (index) => {
-      if (disposed) return;
-      if (index >= candidates.length) {
-        setStatus("error");
-        return;
-      }
-      loader.load(candidates[index], applyTexture, undefined, () => tryLoad(index + 1));
-    };
-    tryLoad(0);
-
-    const forward = new THREE.Vector3();
-    const target = new THREE.Vector3();
-    const projectHotspots = () => {
-      camera.getWorldDirection(forward);
-      const next = {};
-      hotspotsRef.current.forEach((hotspot) => {
-        const direction = panoramaDirection(hotspot.x, hotspot.y);
-        const projected = direction.clone().multiplyScalar(100).project(camera);
-        const x = ((projected.x + 1) / 2) * 100;
-        const y = ((1 - projected.y) / 2) * 100;
-        const hidden = direction.dot(forward) <= 0.05 || x < -5 || x > 105 || y < -5 || y > 105;
-        next[hotspot.id] = { x, y, hidden };
-      });
-      const previous = markerPositionsRef.current;
-      const keys = Object.keys(next);
-      const changed =
-        keys.length !== Object.keys(previous).length ||
-        keys.some((id) => {
-          const before = previous[id];
-          const after = next[id];
-          return !before || before.hidden !== after.hidden || Math.abs(before.x - after.x) > 0.05 || Math.abs(before.y - after.y) > 0.05;
-        });
-      if (changed) {
-        markerPositionsRef.current = next;
-        setMarkerPositions(next);
-      }
-    };
-
-    let frame;
-    const animate = () => {
-      frame = requestAnimationFrame(animate);
-      // 사진의 위·아래가 비어 있으면 그 빈 곳이 화면에 들어오지 않게 위아래 보는 범위를 줄인다.
-      const poleLimit = Math.PI / 2 - 0.01;
-      const halfFov = THREE.MathUtils.degToRad(view.fov) / 2;
-      const { top, bottom } = view.limits;
-      let maxLat = top >= Math.PI / 2 ? poleLimit : Math.min(poleLimit, top - halfFov);
-      let minLat = bottom <= -Math.PI / 2 ? -poleLimit : Math.max(-poleLimit, bottom + halfFov);
-      if (minLat > maxLat) {
-        maxLat = (top + bottom) / 2;
-        minLat = maxLat;
-      }
-      view.lat = Math.max(minLat, Math.min(maxLat, view.lat));
-      if (camera.fov !== view.fov) {
-        camera.fov = view.fov;
-        camera.updateProjectionMatrix();
-      }
-      target.set(Math.cos(view.lat) * Math.cos(view.lon), Math.sin(view.lat), Math.cos(view.lat) * Math.sin(view.lon));
-      camera.lookAt(target);
-      renderer.render(scene, camera);
-      projectHotspots();
-    };
-    animate();
-
-    const handleWheel = (event) => {
-      event.preventDefault();
-      view.fov = Math.max(PANORAMA_MIN_FOV, Math.min(PANORAMA_MAX_FOV, view.fov + event.deltaY * 0.05));
-    };
-    mount.addEventListener("wheel", handleWheel, { passive: false });
-
-    const resizeObserver = new ResizeObserver(() => {
-      const width = mount.clientWidth || 800;
-      const height = mount.clientHeight || 480;
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
-      renderer.setSize(width, height);
-    });
-    resizeObserver.observe(mount);
-
-    return () => {
-      disposed = true;
-      cancelAnimationFrame(frame);
-      resizeObserver.disconnect();
-      mount.removeEventListener("wheel", handleWheel);
-      texture?.dispose();
-      geometry.dispose();
-      material.dispose();
-      renderer.dispose();
-      mount.replaceChildren();
-      cameraRef.current = null;
-    };
-  }, [imageUrl]);
-
-  // 배경 드래그: 둘러보기 / 두 손가락: 확대 / 짧게 클릭(편집 중): 핫스팟 추가
-  function handlePointerDown(event) {
-    if (event.target.closest?.(".marker")) return;
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    const points = [...pointersRef.current.values()];
-    if (points.length === 2) {
-      gestureRef.current = { pinch: Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y), fov: viewRef.current.fov, moved: true };
-    } else {
-      gestureRef.current = { startX: event.clientX, startY: event.clientY, moved: false };
-    }
-  }
-
-  function handlePointerMove(event) {
-    const previous = pointersRef.current.get(event.pointerId);
-    const gesture = gestureRef.current;
-    if (!previous || !gesture) return;
-    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    const view = viewRef.current;
-    const points = [...pointersRef.current.values()];
-    if (points.length >= 2 && gesture.pinch) {
-      const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y) || 1;
-      view.fov = Math.max(PANORAMA_MIN_FOV, Math.min(PANORAMA_MAX_FOV, (gesture.fov * gesture.pinch) / distance));
-      return;
-    }
-    if (Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) > 5) gesture.moved = true;
-    const height = mountRef.current?.clientHeight || 480;
-    const radiansPerPixel = THREE.MathUtils.degToRad(view.fov) / height;
-    view.lon -= (event.clientX - previous.x) * radiansPerPixel;
-    view.lat += (event.clientY - previous.y) * radiansPerPixel;
-  }
-
-  function handlePointerUp(event) {
-    const gesture = gestureRef.current;
-    const wasTracked = pointersRef.current.delete(event.pointerId);
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-    if (pointersRef.current.size > 0) {
-      const [remaining] = pointersRef.current.values();
-      gestureRef.current = { startX: remaining.x, startY: remaining.y, moved: true };
-      return;
-    }
-    gestureRef.current = null;
-    if (!wasTracked || !gesture || gesture.moved || !editing || status !== "ready") return;
-    const point = percentFromClientPoint(event.clientX, event.clientY);
-    if (point) onAdd(point.x, point.y);
-  }
-
-  function handlePointerCancel(event) {
-    pointersRef.current.delete(event.pointerId);
-    gestureRef.current = null;
-  }
-
-  function handleMarkerPointerDown(event, id) {
-    event.stopPropagation();
-    if (!editing) return;
-    setDraggingId(id);
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-  }
-
-  function handleMarkerPointerMove(event, id) {
-    if (!editing || draggingId !== id) return;
-    event.stopPropagation();
-    const point = percentFromClientPoint(event.clientX, event.clientY);
-    if (point) onMove(id, point.x, point.y);
-  }
-
-  function handleMarkerPointerUp(event, id) {
-    event.stopPropagation();
-    if (draggingId !== id) return;
-    setDraggingId(null);
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-  }
-
-  const mountSize = useElementSize(mountRef);
-  const displayPositions = useMemo(() => {
-    if (editing || !mountSize.width || !mountSize.height) return null;
-    const placed = spreadMarkers(
-      hotspots
-        .filter((hotspot) => markerPositions[hotspot.id])
-        .map((hotspot) => {
-          const position = markerPositions[hotspot.id];
-          return {
-            id: hotspot.id,
-            x: (position.x / 100) * mountSize.width,
-            y: (position.y / 100) * mountSize.height,
-            hidden: position.hidden,
-          };
-        }),
-      mountSize.width,
-      mountSize.height,
-    );
-    const percent = {};
-    Object.entries(placed).forEach(([id, point]) => {
-      percent[id] = { x: (point.x / mountSize.width) * 100, y: (point.y / mountSize.height) * 100 };
-    });
-    return percent;
-  }, [editing, hotspots, markerPositions, mountSize.width, mountSize.height]);
-
-  if (status === "error") {
-    return (
-      <div className="panorama-fallback">
-        <ImageStage imageUrl={imageUrl} hotspots={hotspots} selectedId={selectedId} editing={editing} onAdd={onAdd} onSelect={onSelect} onMove={onMove} />
-        <p className="hint">360° 이미지를 입체로 불러오지 못해 평면으로 표시합니다. (이미지 저장소의 CORS 설정을 확인해 주세요.)</p>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      className={`stage panorama-stage ${editing ? "editing" : ""}`}
-      ref={stageRef}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerCancel}
-    >
-      <div ref={mountRef} className="panorama-canvas" />
-      {status !== "ready" && <div className="model-overlay-message">360° 이미지를 불러오는 중입니다...</div>}
-      {status === "ready" &&
-        hotspots.map((hotspot) => {
-          const position = markerPositions[hotspot.id];
-          const hidden = !position || position.hidden;
-          return (
-            <HotspotMarker
-              key={hotspot.id}
-              hotspot={hotspot}
-              selected={selectedId === hotspot.id}
-              onPointerDown={(event) => handleMarkerPointerDown(event, hotspot.id)}
-              onPointerMove={(event) => handleMarkerPointerMove(event, hotspot.id)}
-              onPointerUp={(event) => handleMarkerPointerUp(event, hotspot.id)}
-              onPointerCancel={() => setDraggingId(null)}
-              onClick={(event) => {
-                event.stopPropagation();
-                onSelect(hotspot.id);
-              }}
-              style={{
-                left: `${displayPositions?.[hotspot.id]?.x ?? position?.x ?? 50}%`,
-                top: `${displayPositions?.[hotspot.id]?.y ?? position?.y ?? 50}%`,
-                opacity: hidden ? 0 : 1,
-                pointerEvents: hidden ? "none" : "auto",
-              }}
-            />
-          );
-        })}
-      <div className="panorama-help">
-        {editing ? "드래그해서 둘러보고, 클릭해 핫스팟 추가 · 마커를 끌어 위치 이동" : "드래그해서 둘러보세요 · 휠이나 두 손가락으로 확대"}
-      </div>
-    </div>
   );
 }
 
@@ -2055,258 +1534,6 @@ function GoogleStreetViewStage({ apiKey, project, hotspots, selectedId, editing,
           <span>더블클릭해도 현재 시야에 핫스팟을 추가할 수 있습니다.</span>
         </div>
       )}
-    </div>
-  );
-}
-
-function ModelStage({ modelUrl, hotspots, selectedId, editing, onAdd, onSelect }) {
-  const stageRef = useRef(null);
-  const mountRef = useRef(null);
-  const cameraRef = useRef(null);
-  const modelRef = useRef(null);
-  const rendererRef = useRef(null);
-  const hotspotsRef = useRef(hotspots);
-  const markerPositionsRef = useRef({});
-  const [markerPositions, setMarkerPositions] = useState({});
-  const [modelStatus, setModelStatus] = useState("loading");
-  const [modelMessage, setModelMessage] = useState("");
-
-  useEffect(() => {
-    hotspotsRef.current = hotspots;
-  }, [hotspots]);
-
-  function positionFromEvent(event) {
-    const rect = stageRef.current.getBoundingClientRect();
-    return {
-      x: ((event.clientX - rect.left) / rect.width) * 100,
-      y: ((event.clientY - rect.top) / rect.height) * 100,
-    };
-  }
-
-  function addHotspotFromClientPoint(clientX, clientY) {
-    const camera = cameraRef.current;
-    const model = modelRef.current;
-    const renderer = rendererRef.current;
-    if (!camera || !model || !renderer) return false;
-
-    const rect = renderer.domElement.getBoundingClientRect();
-    const pointer = new THREE.Vector2(
-      ((clientX - rect.left) / rect.width) * 2 - 1,
-      -(((clientY - rect.top) / rect.height) * 2 - 1),
-    );
-    const raycaster = new THREE.Raycaster();
-    raycaster.setFromCamera(pointer, camera);
-    const hit = raycaster.intersectObject(model, true)[0];
-    if (!hit) return false;
-
-    const { x, y } = positionFromEvent({ clientX, clientY });
-    onAdd(x, y, hit.point.x, hit.point.y, hit.point.z);
-    setModelMessage("");
-    return true;
-  }
-
-  function handleDoubleClick(event) {
-    if (!editing || event.target.closest?.(".marker") || event.target.closest?.(".model-stage-actions")) return;
-    const added = addHotspotFromClientPoint(event.clientX, event.clientY);
-    if (!added) setModelMessage("모델 표면을 더블클릭해야 핫스팟을 추가할 수 있습니다.");
-  }
-
-  function addHotspotAtCenter() {
-    const renderer = rendererRef.current;
-    if (!editing || !renderer) return;
-    const rect = renderer.domElement.getBoundingClientRect();
-    const added = addHotspotFromClientPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    if (!added) setModelMessage("화면 중앙에 모델 표면이 오도록 돌린 뒤 다시 눌러주세요.");
-  }
-
-  useEffect(() => {
-    setModelStatus("loading");
-    setModelMessage("");
-    setMarkerPositions({});
-    markerPositionsRef.current = {};
-    const mount = mountRef.current;
-    const width = mount.clientWidth || 800;
-    const height = mount.clientHeight || 480;
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0xf4f5f7);
-    const camera = new THREE.PerspectiveCamera(50, width / height, 0.1, 1000);
-    camera.position.set(0, 0.8, 4);
-    cameraRef.current = camera;
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    rendererRef.current = renderer;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(width, height);
-    mount.appendChild(renderer.domElement);
-    scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2));
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.autoRotate = false;
-    controls.enablePan = false;
-    controls.minDistance = 1.6;
-    controls.maxDistance = 7;
-    const loader = new GLTFLoader();
-    const visibilityRaycaster = new THREE.Raycaster();
-    const cameraPosition = new THREE.Vector3();
-    let frame;
-
-    const projectHotspots = () => {
-      const next = {};
-      camera.getWorldPosition(cameraPosition);
-      hotspotsRef.current.forEach((hotspot) => {
-        if (
-          Number.isFinite(hotspot.worldX) &&
-          Number.isFinite(hotspot.worldY) &&
-          Number.isFinite(hotspot.worldZ)
-        ) {
-          const world = new THREE.Vector3(hotspot.worldX, hotspot.worldY, hotspot.worldZ);
-          const projected = world.clone().project(camera);
-          const visible = projected.z >= -1 && projected.z <= 1;
-          let occluded = false;
-
-          if (visible && modelRef.current) {
-            const direction = world.clone().sub(cameraPosition);
-            const distance = direction.length();
-            visibilityRaycaster.set(cameraPosition, direction.normalize());
-            const hit = visibilityRaycaster.intersectObject(modelRef.current, true)[0];
-            occluded = !!hit && hit.distance < distance - 0.03;
-          }
-
-          next[hotspot.id] = {
-            x: ((projected.x + 1) / 2) * 100,
-            y: ((1 - projected.y) / 2) * 100,
-            hidden: !visible || occluded,
-          };
-          return;
-        }
-
-        next[hotspot.id] = {
-          x: Number.isFinite(hotspot.x) ? hotspot.x : 50,
-          y: Number.isFinite(hotspot.y) ? hotspot.y : 50,
-          hidden: false,
-        };
-      });
-      const previous = markerPositionsRef.current;
-      const keys = Object.keys(next);
-      const changed =
-        keys.length !== Object.keys(previous).length ||
-        keys.some((id) => {
-          const before = previous[id];
-          const after = next[id];
-          return (
-            !before ||
-            before.hidden !== after.hidden ||
-            Math.abs(before.x - after.x) > 0.1 ||
-            Math.abs(before.y - after.y) > 0.1
-          );
-        });
-
-      if (changed) {
-        markerPositionsRef.current = next;
-        setMarkerPositions(next);
-      }
-    };
-
-    const render = () => renderer.render(scene, camera);
-    const fitModel = (target) => {
-      const box = new THREE.Box3().setFromObject(target);
-      const size = box.getSize(new THREE.Vector3());
-      const center = box.getCenter(new THREE.Vector3());
-      const maxAxis = Math.max(size.x, size.y, size.z) || 1;
-      const scale = 2.4 / maxAxis;
-      const fittedSize = size.clone().multiplyScalar(scale);
-      const viewRadius = Math.max(fittedSize.length() / 2, 1);
-
-      target.scale.setScalar(scale);
-      target.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
-      controls.target.set(0, 0, 0);
-      controls.minDistance = Math.max(viewRadius * 0.4, 0.8);
-      controls.maxDistance = Math.max(viewRadius * 6, 7);
-      camera.near = Math.max(viewRadius / 100, 0.01);
-      camera.far = Math.max(viewRadius * 100, 1000);
-      camera.position.set(0, fittedSize.y > fittedSize.x ? viewRadius * 0.35 : viewRadius * 0.15, viewRadius * 2.5);
-      camera.updateProjectionMatrix();
-      controls.update();
-    };
-    loader.load(
-      modelUrl,
-      (gltf) => {
-        modelRef.current = gltf.scene;
-        fitModel(modelRef.current);
-        scene.add(modelRef.current);
-        setModelStatus("ready");
-        projectHotspots();
-        render();
-      },
-      undefined,
-      () => {
-        setModelStatus("error");
-        setModelMessage("3D 모델을 불러오지 못했습니다. GLB/GLTF 파일과 업로드 상태를 확인해주세요.");
-      },
-    );
-    const animate = () => {
-      frame = requestAnimationFrame(animate);
-      controls.update();
-      projectHotspots();
-      render();
-    };
-    animate();
-    const resizeObserver = new ResizeObserver(() => {
-      const nextWidth = mount.clientWidth || 800;
-      const nextHeight = mount.clientHeight || 480;
-      camera.aspect = nextWidth / nextHeight;
-      camera.updateProjectionMatrix();
-      renderer.setSize(nextWidth, nextHeight);
-      projectHotspots();
-      render();
-    });
-    resizeObserver.observe(mount);
-    render();
-    return () => {
-      cancelAnimationFrame(frame);
-      resizeObserver.disconnect();
-      controls.dispose();
-      renderer.dispose();
-      mount.replaceChildren();
-      cameraRef.current = null;
-      modelRef.current = null;
-      rendererRef.current = null;
-    };
-  }, [modelUrl]);
-
-  return (
-    <div className="stage model-stage" ref={stageRef} onDoubleClick={handleDoubleClick}>
-      <div ref={mountRef} className="model-canvas" />
-      {modelStatus !== "ready" && (
-        <div className={`model-overlay-message ${modelStatus === "error" ? "error" : ""}`}>
-          {modelStatus === "error" ? modelMessage : "3D 모델을 불러오는 중입니다..."}
-        </div>
-      )}
-      {hotspots.map((hotspot) => (
-        <HotspotMarker
-          key={hotspot.id}
-          hotspot={hotspot}
-          selected={selectedId === hotspot.id}
-          onClick={(event) => {
-            event.stopPropagation();
-            onSelect(hotspot.id);
-          }}
-          style={{
-            left: `${markerPositions[hotspot.id]?.x ?? hotspot.x}%`,
-            top: `${markerPositions[hotspot.id]?.y ?? hotspot.y}%`,
-            opacity: markerPositions[hotspot.id]?.hidden ? 0 : 1,
-            pointerEvents: markerPositions[hotspot.id]?.hidden ? "none" : "auto",
-          }}
-        />
-      ))}
-      {editing && (
-        <div className="model-stage-actions">
-          <button className="button secondary" type="button" onClick={addHotspotAtCenter} disabled={modelStatus !== "ready"}>
-            <Plus size={16} /> 화면 중앙에 핫스팟
-          </button>
-          <span>{modelMessage || "모델을 돌리고, 표면을 더블클릭해 핫스팟을 추가하세요."}</span>
-        </div>
-      )}
-      {!editing && <p className="hint">Drag to rotate and scroll to zoom.</p>}
     </div>
   );
 }
@@ -2678,7 +1905,13 @@ function Inspector({ hotspot, scenes = [], currentSceneId = null, onChange, onDe
   }
 
   async function addGalleryImages(files) {
-    const urls = await Promise.all(Array.from(files).map((file) => uploadFile(file, { maxSide: SHRINK_MAX_SIDE.gallery })));
+    let urls;
+    try {
+      urls = await Promise.all(Array.from(files).map((file) => uploadFile(file, { maxSide: SHRINK_MAX_SIDE.gallery })));
+    } catch (error) {
+      alert(error instanceof Error ? error.message : "업로드에 실패했습니다.");
+      return;
+    }
     onChange({
       ...hotspot,
       contentType: "gallery",
@@ -2840,24 +2073,26 @@ const SCENE_TYPE_LABELS = {
   [STREETVIEW_BACKGROUND_TYPE]: "Street View",
 };
 
+function isPictureScene({ backgroundType, imageUrl }) {
+  return ["image", "360"].includes(backgroundType) && Boolean(imageUrl) && !imageUrl.startsWith("google-streetview:");
+}
+
+function sceneTypeIcon(backgroundType) {
+  if (backgroundType === "glb") return Box;
+  if (backgroundType === "360") return Globe2;
+  if (backgroundType === STREETVIEW_BACKGROUND_TYPE) return MapPinned;
+  return FileImage;
+}
+
 function SceneThumb({ scene }) {
-  const isPicture =
-    ["image", "360"].includes(scene.backgroundType) && scene.imageUrl && !scene.imageUrl.startsWith("google-streetview:");
-  if (isPicture) {
+  if (isPictureScene(scene)) {
     return (
       <span className="scene-thumb">
         <img src={scene.imageUrl} alt="" />
       </span>
     );
   }
-  const Icon =
-    scene.backgroundType === "glb"
-      ? Box
-      : scene.backgroundType === "360"
-        ? Globe2
-        : scene.backgroundType === STREETVIEW_BACKGROUND_TYPE
-          ? MapPinned
-          : FileImage;
+  const Icon = sceneTypeIcon(scene.backgroundType);
   return (
     <span className="scene-thumb">
       <Icon size={20} />
@@ -2967,7 +2202,7 @@ function Editor({ user, authLoading, accessToken }) {
   const fileRef = useRef(null);
   const lastIdParamRef = useRef(idParam);
   const quizProgress = useQuizProgress(projectId);
-  const mapsKey = useRuntimeGoogleMapsBrowserKey(accessToken);
+  const mapsKey = useRuntimeGoogleMapsBrowserKey({ enabled: hasStreetViewScene(scenes), accessToken });
 
   const activeScene = scenes.find((scene) => scene.id === activeSceneId) || scenes[0];
   const activeSceneRef = useRef(activeScene.id);
@@ -3485,12 +2720,16 @@ function Editor({ user, authLoading, accessToken }) {
       )}
       {lockNotice && <LockNotice gate={lockNotice} onClose={() => setLockNotice(null)} />}
       {streetViewImportOpen && (
-        <GoogleStreetViewImportModal
-          accessToken={accessToken}
-          browserKey={mapsKey.apiKey}
-          onApply={applyStreetViewBackground}
-          onClose={() => setStreetViewImportOpen(false)}
-        />
+        <ChunkBoundary>
+          <Suspense fallback={null}>
+            <LazyStreetViewImportModal
+              accessToken={accessToken}
+              browserKey={mapsKey.apiKey}
+              onApply={applyStreetViewBackground}
+              onClose={() => setStreetViewImportOpen(false)}
+            />
+          </Suspense>
+        </ChunkBoundary>
       )}
       {shareUrl && <ShareLinkModal title="프로젝트 공유" url={shareUrl} onClose={() => setShareUrl("")} />}
     </main>
@@ -3761,7 +3000,7 @@ function ViewProject() {
   const [activeSceneId, setActiveSceneId] = useState(null);
   const [shareUrl, setShareUrl] = useState("");
   const [lockNotice, setLockNotice] = useState(null);
-  const mapsKey = useRuntimeGoogleMapsBrowserKey();
+  const mapsKey = useRuntimeGoogleMapsBrowserKey({ enabled: hasStreetViewScene(project?.scenes) });
   const quizProgress = useQuizProgress(id);
   const escape = useEscapeSession(id);
   const [successOpen, setSuccessOpen] = useState(false);
