@@ -13,6 +13,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Download,
   Eye,
   FileImage,
   Globe2,
@@ -47,6 +48,8 @@ import {
   streetViewPointFromScreen,
 } from "./lib/streetview";
 import { HotspotMarker, ImageStage, defaultColor, icons } from "./stages/shared";
+import ProjectImportModal from "./components/ProjectImportModal";
+import { checkProjectFile, exportFileName, exportProject } from "./lib/projectFile";
 import "./styles.css";
 
 // three.js(약 0.6MB)가 들어가는 화면은 360°·3D 장면이 있을 때만 받는다.
@@ -524,6 +527,17 @@ async function duplicateProjects(projects, userId) {
   return (result.data || []).map(projectFromRow);
 }
 
+// 불러오기는 항상 새 줄을 넣는다(insert). 기존 작품을 덮어쓸 수 있는 upsert는 쓰지 않는다.
+async function createImportedProject(project, userId) {
+  if (!userId) throw new Error("로그인한 뒤 불러와 주세요.");
+  const id = crypto.randomUUID();
+  const scenes = normalizeScenes(project.scenes);
+  await runWithSceneFallback([scenes], (includeScenes) =>
+    supabase.from("projects").insert(rowFromProject({ ...project, id, scenes }, userId, { includeScenes })),
+  );
+  return id;
+}
+
 async function withProjectViewCounts(projects) {
   if (!projects.length) return projects;
   const ids = projects.map((project) => project.id);
@@ -656,6 +670,13 @@ const UPLOADABLE_TYPES = new Set([
   "model/gltf-binary",
   "model/gltf+json",
 ]);
+// 작품 불러오기도 편집 화면과 같은 업로드 규칙을 쓴다.
+const IMPORT_FILE_RULES = {
+  isUploadable: (file) => UPLOADABLE_TYPES.has(getUploadContentType(file)),
+  isModel: (file) => getUploadContentType(file).startsWith("model/"),
+  minBytes: MIN_UPLOAD_BYTES,
+  maxBytes: MAX_UPLOAD_BYTES,
+};
 const UPLOAD_LOGIN_MESSAGE = "로그인이 만료되었습니다. 다시 로그인한 뒤 업로드해 주세요.";
 
 async function uploadFile(originalFile, { maxSide = 0 } = {}) {
@@ -717,6 +738,21 @@ async function uploadFile(originalFile, { maxSide = 0 } = {}) {
   if (response.status === 401) throw new Error(UPLOAD_LOGIN_MESSAGE);
   if (!response.ok || !result.url) throw new Error(result.error || "Upload failed.");
   return result.url;
+}
+
+function downloadProjectFile(project) {
+  const data = exportProject(project);
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+  link.download = exportFileName(project.name);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+  const { errors } = checkProjectFile(data);
+  if (errors.length) {
+    alert(`파일을 내보냈습니다. 다만 아래를 고쳐야 다시 불러올 수 있어요.\n\n${errors.slice(0, 8).join("\n")}${errors.length > 8 ? `\n외 ${errors.length - 8}개` : ""}`);
+  }
 }
 
 function parseEmbed(code) {
@@ -1161,6 +1197,7 @@ function Home({ user, authLoading }) {
   const [manageBusy, setManageBusy] = useState(false);
   const [manageMessage, setManageMessage] = useState("");
   const [deletePending, setDeletePending] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const galleryMode = !user;
 
   const refresh = useCallback(() => {
@@ -1252,11 +1289,24 @@ function Home({ user, authLoading }) {
       <AppHeader>
         <AuthPanel user={user} loading={authLoading} />
         {user && (
-          <Button onClick={() => navigate("/editor")}>
-            <Plus size={17} /> 새 프로젝트
-          </Button>
+          <div className="row">
+            <Button variant="secondary" onClick={() => setImportOpen(true)}>
+              <Upload size={17} /> 불러오기
+            </Button>
+            <Button onClick={() => navigate("/editor")}>
+              <Plus size={17} /> 새 프로젝트
+            </Button>
+          </div>
         )}
       </AppHeader>
+      {user && importOpen && (
+        <ProjectImportModal
+          rules={IMPORT_FILE_RULES}
+          uploadFile={(file, use) => uploadFile(file, { maxSide: SHRINK_MAX_SIDE[use] || 0 })}
+          onCreate={async (project) => navigate(`/editor?id=${await createImportedProject(project, user.id)}`)}
+          onClose={() => setImportOpen(false)}
+        />
+      )}
       <section className="hero">
         <div className="eyebrow">
           <Sparkles size={16} /> Teacher Interactive Builder
@@ -1885,7 +1935,7 @@ function QuizEditor({ hotspot, onChange }) {
   );
 }
 
-function Inspector({ hotspot, scenes = [], currentSceneId = null, onChange, onDelete }) {
+function Inspector({ hotspot, scenes = [], currentSceneId = null, relocating = false, onRelocate = null, onChange, onDelete }) {
   const fileRef = useRef(null);
   if (!hotspot) return <div className="empty-panel">이미지를 클릭해 핫스팟을 만들거나 왼쪽 목록에서 선택하세요.</div>;
   const otherScenes = scenes.filter((scene) => scene.id !== currentSceneId);
@@ -1951,6 +2001,14 @@ function Inspector({ hotspot, scenes = [], currentSceneId = null, onChange, onDe
           <Trash2 size={16} />
         </Button>
       </div>
+      {onRelocate && (
+        <>
+          <Button variant="secondary" onClick={() => onRelocate(relocating ? null : hotspot.id)}>
+            <MapPinned size={16} /> {relocating ? "위치 찍기 취소" : "위치 다시 찍기"}
+          </Button>
+          {relocating && <p className="field-note">배경에서 옮길 자리를 더블클릭하세요.</p>}
+        </>
+      )}
       <label>마커 아이콘</label>
       <div className="choice-grid">
         {icons.map(({ value, label, icon: Icon }) => (
@@ -2204,6 +2262,7 @@ function Editor({ user, authLoading, accessToken }) {
   const [projectLoading, setProjectLoading] = useState(isExistingProject);
   const [projectMissing, setProjectMissing] = useState(false);
   const [lockNotice, setLockNotice] = useState(null);
+  const [relocatingId, setRelocatingId] = useState(null);
   const [dirty, setDirty] = useState(false);
   const fileRef = useRef(null);
   const lastIdParamRef = useRef(idParam);
@@ -2373,6 +2432,13 @@ function Editor({ user, authLoading, accessToken }) {
   }
 
   function addHotspot(x, y, worldX, worldY, worldZ, extra = {}) {
+    // '위치 다시 찍기' 중이면 새로 만들지 않고 고른 핫스팟을 그 자리로 옮긴다.
+    if (relocatingId && relocatingId === selectedId) {
+      const position = { x, y, ...(Number.isFinite(worldX) && { worldX, worldY, worldZ }), ...extra };
+      setHotspots((items) => items.map((item) => (item.id === relocatingId ? { ...item, ...position } : item)));
+      setRelocatingId(null);
+      return;
+    }
     const hotspot = {
       id: crypto.randomUUID(),
       x,
@@ -2542,7 +2608,7 @@ function Editor({ user, authLoading, accessToken }) {
     }
     return <ImageStage imageUrl={imageUrl} {...props} />;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeScene, backgroundType, editingEnabled, hotspots, imageUrl, mapsKey.apiKey, quizProgress.isSolved, scenes, selectedId, sourceMetadata]);
+  }, [activeScene, backgroundType, editingEnabled, hotspots, imageUrl, mapsKey.apiKey, quizProgress.isSolved, relocatingId, scenes, selectedId, sourceMetadata]);
 
   const activeContent = hotspots.find((hotspot) => hotspot.id === activeContentId);
   const projectHasKeys = scenes.some((scene) => sceneKeyHotspots(scene).length > 0);
@@ -2606,6 +2672,7 @@ function Editor({ user, authLoading, accessToken }) {
             <>
               <Button variant="secondary" onClick={handleSave} disabled={saving}><Save size={16} /> {saving ? "저장 중..." : "저장"}</Button>
               <Button variant="secondary" onClick={copyViewLink} disabled={saving}><Share2 size={16} /> 공유</Button>
+              <Button variant="secondary" onClick={() => downloadProjectFile({ name, scenes })} title="지금 작품을 JSON 파일로 내려받습니다"><Download size={16} /> 내보내기</Button>
             </>
           )}
           {canEdit && (
@@ -2731,6 +2798,8 @@ function Editor({ user, authLoading, accessToken }) {
               hotspot={selected}
               scenes={scenes}
               currentSceneId={activeScene.id}
+              relocating={Boolean(selectedId) && relocatingId === selectedId}
+              onRelocate={["glb", STREETVIEW_BACKGROUND_TYPE].includes(backgroundType) ? setRelocatingId : null}
               onChange={updateHotspot}
               onDelete={removeHotspot}
             />
