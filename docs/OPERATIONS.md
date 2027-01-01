@@ -81,6 +81,11 @@ R2_BUCKET
 R2_PUBLIC_BASE_URL
 ```
 
+`/api/upload` and `/api/upload-url` require a logged-in Supabase user (`Authorization: Bearer <access token>`).
+Allowed types: JPG, PNG, WebP, GIF, AVIF, BMP, GLB, GLTF. SVG is refused because it can carry scripts. The list lives in
+both `api/r2.js` and `source-restored/src/main.jsx`; change them together. New files are stored under
+`uploads/<user id>/<date>/`. Older files stay where they are.
+
 Never put `R2_SECRET_ACCESS_KEY` in frontend code. The browser uploads through `/api/upload`, and that server function sends the file to R2.
 
 ## Login-based project ownership

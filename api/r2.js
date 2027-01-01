@@ -2,8 +2,18 @@ const crypto = require("node:crypto");
 
 const MAX_PROXY_UPLOAD_BYTES = 15 * 1024 * 1024;
 const MAX_DIRECT_UPLOAD_BYTES = 100 * 1024 * 1024;
-const ALLOWED_MIME_PREFIXES = ["image/"];
-const ALLOWED_MIME_TYPES = new Set(["model/gltf-binary", "model/gltf+json", "application/octet-stream"]);
+// The stored extension always comes from this table, never from the file name.
+// SVG is left out on purpose: it can carry scripts.
+const EXTENSION_BY_MIME_TYPE = new Map([
+  ["image/jpeg", "jpg"],
+  ["image/png", "png"],
+  ["image/webp", "webp"],
+  ["image/gif", "gif"],
+  ["image/avif", "avif"],
+  ["image/bmp", "bmp"],
+  ["model/gltf-binary", "glb"],
+  ["model/gltf+json", "gltf"],
+]);
 
 function getRequiredEnv(name) {
   const value = process.env[name];
@@ -27,25 +37,14 @@ function encodeQueryValue(value) {
   return encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-function safeExtension(fileName, mimeType) {
-  const fromName = (fileName || "").split(".").pop()?.toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (fromName && fromName.length <= 8) return fromName;
-  if (mimeType === "image/jpeg") return "jpg";
-  if (mimeType === "image/png") return "png";
-  if (mimeType === "image/gif") return "gif";
-  if (mimeType === "image/webp") return "webp";
-  if (mimeType === "model/gltf-binary") return "glb";
-  if (mimeType === "model/gltf+json") return "gltf";
-  return "bin";
-}
-
 function isAllowedMimeType(mimeType) {
-  return ALLOWED_MIME_PREFIXES.some((prefix) => mimeType.startsWith(prefix)) || ALLOWED_MIME_TYPES.has(mimeType);
+  return EXTENSION_BY_MIME_TYPE.has(mimeType);
 }
 
-function createObjectKey(fileName, contentType) {
-  const extension = safeExtension(fileName, contentType);
-  return `uploads/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}.${extension}`;
+function createObjectKey(userId, contentType) {
+  const extension = EXTENSION_BY_MIME_TYPE.get(contentType);
+  if (!extension) throw new Error("Unsupported file type");
+  return `uploads/${encodePathSegment(userId)}/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}.${extension}`;
 }
 
 function getPublicUrl(key) {
@@ -112,14 +111,16 @@ async function putObjectToR2({ key, body, contentType }) {
   }
 }
 
-function createPresignedPutUrl({ key, contentType, expiresIn = 900 }) {
+// Content-Length is signed, so R2 rejects a file whose size differs from the one
+// that was checked. Browsers send that header by themselves.
+function createPresignedPutUrl({ key, contentType, contentLength, expiresIn = 900 }) {
   const { accessKeyId, secretAccessKey, bucket, endpoint, host, region, service } = getR2Config();
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
   const dateStamp = amzDate.slice(0, 8);
   const canonicalUri = `/${encodePathSegment(bucket)}/${key.split("/").map(encodePathSegment).join("/")}`;
   const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-  const signedHeaders = "content-type;host";
+  const signedHeaders = "content-length;content-type;host";
   const params = {
     "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
     "X-Amz-Credential": `${accessKeyId}/${credentialScope}`,
@@ -131,7 +132,7 @@ function createPresignedPutUrl({ key, contentType, expiresIn = 900 }) {
     .sort()
     .map((name) => `${encodeQueryValue(name)}=${encodeQueryValue(params[name])}`)
     .join("&");
-  const canonicalHeaders = [`content-type:${contentType}`, `host:${host}`].join("\n");
+  const canonicalHeaders = [`content-length:${contentLength}`, `content-type:${contentType}`, `host:${host}`].join("\n");
   const canonicalRequest = ["PUT", canonicalUri, canonicalQuery, canonicalHeaders + "\n", signedHeaders, "UNSIGNED-PAYLOAD"].join("\n");
   const stringToSign = ["AWS4-HMAC-SHA256", amzDate, credentialScope, hash(canonicalRequest)].join("\n");
   const signature = sign({ secretAccessKey, dateStamp, region, service, stringToSign });

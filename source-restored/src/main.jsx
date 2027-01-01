@@ -372,7 +372,7 @@ function projectFromRow(row) {
     backgroundType: first.backgroundType,
     ownerId: row.owner_id || null,
     createdAt: new Date(row.created_at).getTime(),
-    viewCount: Number(row.view_count) || 0,
+    viewCount: null, // null = 모름(화면에 표시하지 않음). withProjectViewCounts가 채운다.
     lastViewedAt: row.last_viewed_at ? new Date(row.last_viewed_at).getTime() : null,
     ...pickSourceMetadata(first),
   };
@@ -442,8 +442,8 @@ async function listPublicGalleryProjects() {
     .eq("owner_id", publicGalleryOwnerId)
     .order("created_at", { ascending: false });
   if (error) return [];
-  const projects = (data || []).map(projectFromRow);
-  return withProjectViewCounts(projects);
+  // 조회수는 소유자만 읽을 수 있다(RLS). 비로그인 조회는 오류 없이 빈 목록이 와서 0회로 보이므로 묻지 않는다.
+  return (data || []).map(projectFromRow);
 }
 
 async function loadProject(id) {
@@ -608,7 +608,29 @@ async function shrinkImage(file, maxSide) {
   }
 }
 
+// api/r2.js의 허용 목록과 같아야 한다.
+const UPLOADABLE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/bmp",
+  "model/gltf-binary",
+  "model/gltf+json",
+]);
+const UPLOAD_LOGIN_MESSAGE = "로그인이 만료되었습니다. 다시 로그인한 뒤 업로드해 주세요.";
+
 async function uploadFile(originalFile, { maxSide = 0 } = {}) {
+  if (!UPLOADABLE_TYPES.has(getUploadContentType(originalFile))) {
+    throw new Error("올릴 수 없는 파일 형식입니다. 그림은 JPG, PNG, WebP, GIF로 바꿔서 올려 주세요.");
+  }
+  // getSession은 만료된 토큰을 새로 받아 준다.
+  const { data: auth } = await supabase.auth.getSession();
+  const accessToken = auth.session?.access_token;
+  if (!accessToken) throw new Error(UPLOAD_LOGIN_MESSAGE);
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` };
+
   const file = await shrinkImage(originalFile, maxSide);
   const contentType = getUploadContentType(file);
   const shouldUploadDirectly = file.size > DIRECT_UPLOAD_THRESHOLD || /\.(glb|gltf)$/i.test(file.name);
@@ -616,14 +638,14 @@ async function uploadFile(originalFile, { maxSide = 0 } = {}) {
   if (shouldUploadDirectly) {
     const ticketResponse = await fetch("/api/upload-url", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
-        fileName: file.name,
         contentType,
         size: file.size,
       }),
     });
     const ticket = await ticketResponse.json().catch(() => ({}));
+    if (ticketResponse.status === 401) throw new Error(UPLOAD_LOGIN_MESSAGE);
     if (!ticketResponse.ok || !ticket.uploadUrl || !ticket.url) {
       throw new Error(ticket.error || "Could not prepare upload.");
     }
@@ -648,14 +670,14 @@ async function uploadFile(originalFile, { maxSide = 0 } = {}) {
   });
   const response = await fetch("/api/upload", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
-      fileName: file.name,
       contentType,
       base64,
     }),
   });
   const result = await response.json().catch(() => ({}));
+  if (response.status === 401) throw new Error(UPLOAD_LOGIN_MESSAGE);
   if (!response.ok || !result.url) throw new Error(result.error || "Upload failed.");
   return result.url;
 }
@@ -994,12 +1016,17 @@ function ShareLinkModal({ title = "공유 링크", url, onClose }) {
   );
 }
 
-function useRuntimeGoogleMapsBrowserKey(accessToken) {
+function hasStreetViewScene(scenes = []) {
+  return scenes.some((scene) => scene.backgroundType === STREETVIEW_BACKGROUND_TYPE);
+}
+
+// enabled가 켜질 때만 키를 받는다. Street View가 없는 작품은 호출하지 않는다.
+function useRuntimeGoogleMapsBrowserKey({ enabled, accessToken = "" }) {
   const [apiKey, setApiKey] = useState(googleMapsBrowserKey);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (apiKey) return;
+    if (!enabled || apiKey) return;
     let cancelled = false;
     const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
     fetch("/api/maps-browser-key", { headers })
@@ -1014,7 +1041,7 @@ function useRuntimeGoogleMapsBrowserKey(accessToken) {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, apiKey]);
+  }, [accessToken, apiKey, enabled]);
 
   return { apiKey, error };
 }
@@ -1198,6 +1225,19 @@ function AppHeader({ children }) {
       </Link>
       {children}
     </header>
+  );
+}
+
+// 3D 모델(.glb)과 Street View 주소는 <img>로 그릴 수 없어 아이콘으로 보여 준다.
+function ProjectThumb({ project }) {
+  const [failed, setFailed] = useState(false);
+  if (isPictureScene(project) && !failed) return <img src={project.imageUrl} alt="" onError={() => setFailed(true)} />;
+  const Icon = sceneTypeIcon(project.backgroundType);
+  return (
+    <div className="project-thumb">
+      <Icon size={40} aria-hidden="true" />
+      {SCENE_TYPE_LABELS[project.backgroundType] && <span>{SCENE_TYPE_LABELS[project.backgroundType]}</span>}
+    </div>
   );
 }
 
@@ -1386,15 +1426,17 @@ function Home({ user, authLoading }) {
                     <span>선택</span>
                   </label>
                 )}
-                <img src={project.imageUrl || "/placeholder.svg"} alt="" />
-                <div>
+                <ProjectThumb project={project} />
+                <div className="project-card-body">
                   <h3>{project.name}</h3>
                   <p>
                     {project.scenes.length > 1
                       ? `장면 ${project.scenes.length}개 · 핫스팟 ${countHotspots(project.scenes)}개`
                       : `${project.hotspots.length}개 핫스팟 · ${project.backgroundType}`}
                   </p>
-                  <p className="project-views">조회 {project.viewCount.toLocaleString("ko-KR")}회</p>
+                  {project.viewCount != null && (
+                    <p className="project-views">조회 {project.viewCount.toLocaleString("ko-KR")}회</p>
+                  )}
                   {!manageMode && (
                     <div className="row">
                       {user && (
@@ -2678,7 +2720,13 @@ function Inspector({ hotspot, scenes = [], currentSceneId = null, onChange, onDe
   }
 
   async function addGalleryImages(files) {
-    const urls = await Promise.all(Array.from(files).map((file) => uploadFile(file, { maxSide: SHRINK_MAX_SIDE.gallery })));
+    let urls;
+    try {
+      urls = await Promise.all(Array.from(files).map((file) => uploadFile(file, { maxSide: SHRINK_MAX_SIDE.gallery })));
+    } catch (error) {
+      alert(error instanceof Error ? error.message : "업로드에 실패했습니다.");
+      return;
+    }
     onChange({
       ...hotspot,
       contentType: "gallery",
@@ -2840,24 +2888,26 @@ const SCENE_TYPE_LABELS = {
   [STREETVIEW_BACKGROUND_TYPE]: "Street View",
 };
 
+function isPictureScene({ backgroundType, imageUrl }) {
+  return ["image", "360"].includes(backgroundType) && Boolean(imageUrl) && !imageUrl.startsWith("google-streetview:");
+}
+
+function sceneTypeIcon(backgroundType) {
+  if (backgroundType === "glb") return Box;
+  if (backgroundType === "360") return Globe2;
+  if (backgroundType === STREETVIEW_BACKGROUND_TYPE) return MapPinned;
+  return FileImage;
+}
+
 function SceneThumb({ scene }) {
-  const isPicture =
-    ["image", "360"].includes(scene.backgroundType) && scene.imageUrl && !scene.imageUrl.startsWith("google-streetview:");
-  if (isPicture) {
+  if (isPictureScene(scene)) {
     return (
       <span className="scene-thumb">
         <img src={scene.imageUrl} alt="" />
       </span>
     );
   }
-  const Icon =
-    scene.backgroundType === "glb"
-      ? Box
-      : scene.backgroundType === "360"
-        ? Globe2
-        : scene.backgroundType === STREETVIEW_BACKGROUND_TYPE
-          ? MapPinned
-          : FileImage;
+  const Icon = sceneTypeIcon(scene.backgroundType);
   return (
     <span className="scene-thumb">
       <Icon size={20} />
@@ -2967,7 +3017,7 @@ function Editor({ user, authLoading, accessToken }) {
   const fileRef = useRef(null);
   const lastIdParamRef = useRef(idParam);
   const quizProgress = useQuizProgress(projectId);
-  const mapsKey = useRuntimeGoogleMapsBrowserKey(accessToken);
+  const mapsKey = useRuntimeGoogleMapsBrowserKey({ enabled: hasStreetViewScene(scenes), accessToken });
 
   const activeScene = scenes.find((scene) => scene.id === activeSceneId) || scenes[0];
   const activeSceneRef = useRef(activeScene.id);
@@ -3761,7 +3811,7 @@ function ViewProject() {
   const [activeSceneId, setActiveSceneId] = useState(null);
   const [shareUrl, setShareUrl] = useState("");
   const [lockNotice, setLockNotice] = useState(null);
-  const mapsKey = useRuntimeGoogleMapsBrowserKey();
+  const mapsKey = useRuntimeGoogleMapsBrowserKey({ enabled: hasStreetViewScene(project?.scenes) });
   const quizProgress = useQuizProgress(id);
   const escape = useEscapeSession(id);
   const [successOpen, setSuccessOpen] = useState(false);

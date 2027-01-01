@@ -322,12 +322,26 @@ a {
 .project-card img {
   aspect-ratio: 16 / 9;
   background: var(--soft);
+  display: block;
   height: auto;
   object-fit: cover;
   width: 100%;
 }
 
-.project-card > div {
+.project-thumb {
+  align-items: center;
+  aspect-ratio: 16 / 9;
+  background: var(--soft);
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  font-size: 14px;
+  font-weight: 700;
+  gap: 6px;
+  justify-content: center;
+}
+
+.project-card-body {
   padding: 14px;
 }
 

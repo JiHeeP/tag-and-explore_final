@@ -5,6 +5,7 @@ const {
   isAllowedMimeType,
   putObjectToR2,
 } = require("./r2");
+const { requireAuthenticatedUser } = require("./maps-auth");
 
 function json(res, statusCode, body) {
   res.statusCode = statusCode;
@@ -28,9 +29,9 @@ module.exports = async function handler(req, res) {
   }
 
   try {
+    const user = await requireAuthenticatedUser(req);
     const body = await readJsonBody(req);
-    const fileName = typeof body.fileName === "string" ? body.fileName : "upload.bin";
-    const contentType = typeof body.contentType === "string" ? body.contentType : "application/octet-stream";
+    const contentType = typeof body.contentType === "string" ? body.contentType : "";
     const base64 = typeof body.base64 === "string" ? body.base64 : "";
 
     if (!base64) return json(res, 400, { error: "Missing file data" });
@@ -40,7 +41,7 @@ module.exports = async function handler(req, res) {
     if (!fileBuffer.length) return json(res, 400, { error: "Empty file" });
     if (fileBuffer.length > MAX_PROXY_UPLOAD_BYTES) return json(res, 413, { error: "Upload is too large" });
 
-    const key = createObjectKey(fileName, contentType);
+    const key = createObjectKey(user.id, contentType);
 
     await putObjectToR2({ key, body: fileBuffer, contentType });
 
@@ -49,6 +50,6 @@ module.exports = async function handler(req, res) {
       url: getPublicUrl(key),
     });
   } catch (error) {
-    return json(res, 500, { error: error instanceof Error ? error.message : "Upload failed" });
+    return json(res, error.statusCode || 500, { error: error instanceof Error ? error.message : "Upload failed" });
   }
 };
