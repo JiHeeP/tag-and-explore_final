@@ -1986,6 +1986,10 @@ function Inspector({ hotspot, scenes = [], currentSceneId = null, relocating = f
     onChange({ ...hotspot, mediaItems });
   }
 
+  function removeMedia(id) {
+    onChange({ ...hotspot, mediaItems: hotspot.mediaItems.filter((item) => item.id !== id) });
+  }
+
   return (
     <div className="inspector-form">
       <div className="panel-heading">
@@ -2114,8 +2118,9 @@ function Inspector({ hotspot, scenes = [], currentSceneId = null, relocating = f
                 <span>이미지 {index + 1}</span>
                 <input value={item.caption || ""} onChange={(event) => updateMediaCaption(item.id, event.target.value)} placeholder="캡션" />
               </div>
-              <Button variant="ghost" onClick={() => moveMedia(item.id, "up")}><ChevronUp size={15} /></Button>
-              <Button variant="ghost" onClick={() => moveMedia(item.id, "down")}><ChevronDown size={15} /></Button>
+              <Button variant="ghost" title="위로" aria-label="위로" onClick={() => moveMedia(item.id, "up")}><ChevronUp size={15} /></Button>
+              <Button variant="ghost" title="아래로" aria-label="아래로" onClick={() => moveMedia(item.id, "down")}><ChevronDown size={15} /></Button>
+              <Button variant="ghost" title="이미지 삭제" aria-label="이미지 삭제" onClick={() => removeMedia(item.id)}><Trash2 size={15} /></Button>
             </div>
           ))}
         </div>
@@ -2258,10 +2263,11 @@ function Editor({ user, authLoading, accessToken }) {
   const [projectMissing, setProjectMissing] = useState(false);
   const [lockNotice, setLockNotice] = useState(null);
   const [relocatingId, setRelocatingId] = useState(null);
+  const [dirty, setDirty] = useState(false);
   const fileRef = useRef(null);
   const lastIdParamRef = useRef(idParam);
   const quizProgress = useQuizProgress(projectId);
-  const mapsKey = useRuntimeGoogleMapsBrowserKey({ enabled: hasStreetViewScene(scenes), accessToken });
+  const mapsKey = useRuntimeGoogleMapsBrowserKey({ enabled: streetViewImportOpen || hasStreetViewScene(scenes), accessToken });
 
   const activeScene = scenes.find((scene) => scene.id === activeSceneId) || scenes[0];
   const activeSceneRef = useRef(activeScene.id);
@@ -2273,9 +2279,20 @@ function Editor({ user, authLoading, accessToken }) {
   const canEdit = !!user && !authLoading && !projectLoading && (!isExistingProject || ownerId === user.id);
   const editingEnabled = canEdit && editing;
 
+  useEffect(() => {
+    if (!dirty || !canEdit) return undefined;
+    const handleBeforeUnload = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [canEdit, dirty]);
+
   // Every background/hotspot edit is scoped to one scene. The scene id is
   // captured at call time so async work (uploads) lands in the right scene.
   const patchScene = useCallback((patch, sceneId = activeSceneRef.current) => {
+    setDirty(true);
     setScenes((items) =>
       items.map((scene) => (scene.id === sceneId ? { ...scene, ...(typeof patch === "function" ? patch(scene) : patch) } : scene)),
     );
@@ -2302,6 +2319,7 @@ function Editor({ user, authLoading, accessToken }) {
         setOwnerId(project.ownerId);
         setScenes(project.scenes);
         setActiveSceneId((current) => (project.scenes.some((scene) => scene.id === current) ? current : project.scenes[0].id));
+        setDirty(false);
         setProjectLoading(false);
       });
       return;
@@ -2314,6 +2332,7 @@ function Editor({ user, authLoading, accessToken }) {
       setActiveSceneId(null);
       setSelectedId(null);
       setActiveContentId(null);
+      setDirty(false);
     }
     setOwnerId(user?.id || null);
     setProjectLoading(false);
@@ -2460,6 +2479,13 @@ function Editor({ user, authLoading, accessToken }) {
   }
 
   function resetSceneBackground(nextType) {
+    if (nextType === backgroundType) return;
+    if (imageUrl || hotspots.length > 0) {
+      const warning = hotspots.length
+        ? `배경 유형을 바꾸면 현재 장면의 배경과 핫스팟 ${hotspots.length}개가 초기화됩니다. 계속할까요?`
+        : "배경 유형을 바꾸면 현재 장면의 배경이 초기화됩니다. 계속할까요?";
+      if (!window.confirm(warning)) return;
+    }
     patchScene({
       backgroundType: nextType,
       imageUrl: null,
@@ -2525,6 +2551,7 @@ function Editor({ user, authLoading, accessToken }) {
     try {
       const result = await saveProject({ id: projectId, name, scenes }, user.id);
       setOwnerId(user.id);
+      setDirty(false);
       if (!idParam) navigate(`/editor?id=${projectId}`, { replace: true });
       if (!silent) {
         alert(
@@ -2596,7 +2623,15 @@ function Editor({ user, authLoading, accessToken }) {
             <ArrowLeft size={17} />
           </Button>
           <Sparkles size={21} />
-          <input className="title-input" value={name} disabled={!canEdit} onChange={(event) => setName(event.target.value)} />
+          <input
+            className="title-input"
+            value={name}
+            disabled={!canEdit}
+            onChange={(event) => {
+              setName(event.target.value);
+              setDirty(true);
+            }}
+          />
         </div>
         <div className="toolbar">
           <AuthPanel user={user} loading={authLoading} />
